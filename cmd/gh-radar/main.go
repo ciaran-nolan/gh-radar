@@ -38,7 +38,7 @@ func run() error {
 	watcher := watch.New(cfg, gh)
 	notifier := notify.Notifier{Chime: cfg.Chime, Desktop: cfg.DesktopNotify}
 
-	p := tea.NewProgram(tui.New(gh, watcher, cfg.CopilotReqPerReview))
+	p := tea.NewProgram(tui.New(gh, watcher, cfg))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

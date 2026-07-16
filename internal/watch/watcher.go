@@ -6,6 +6,7 @@ package watch
 import (
 	"context"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/ciaran-nolan/gh-radar/internal/config"
@@ -34,6 +35,13 @@ type Watcher struct {
 	prev      map[string]state.Snapshot
 	refreshCh chan struct{}
 
+	// Repos currently being watched; updatable at runtime from the UI.
+	enabled  []string
+	updateCh chan []string
+	// Repos whose PRs should not fire "opened" events on the next refresh
+	// (just-enabled repos aren't news).
+	quiet map[string]bool
+
 	// When each pending review request was first observed, keyed
 	// "repo#num/bot". Requests already pending at startup are timed from
 	// startup, so a stall alert is at worst delayed by one threshold.
@@ -48,10 +56,15 @@ func New(cfg config.Config, gh *ghapi.Client) *Watcher {
 		gh:           gh,
 		prev:         map[string]state.Snapshot{},
 		refreshCh:    make(chan struct{}, 1),
+		enabled:      cfg.EnabledRepos(),
+		updateCh:     make(chan []string, 4),
 		reqFirstSeen: map[string]time.Time{},
 		stallAlerted: map[string]bool{},
 	}
 }
+
+// UpdateRepos swaps the watched repo set at runtime and triggers a refresh.
+func (w *Watcher) UpdateRepos(names []string) { w.updateCh <- names }
 
 func trackKey(key string, bot state.Bot) string { return key + "/" + string(bot) }
 
@@ -71,6 +84,9 @@ func (w *Watcher) Run(ctx context.Context, emit func(msg any)) {
 		case <-ctx.Done():
 			return
 		case <-w.refreshCh:
+			w.refresh(emit)
+		case names := <-w.updateCh:
+			w.applyRepos(names)
 			w.refresh(emit)
 		case <-ticker.C:
 			ticks++
@@ -105,7 +121,7 @@ func (w *Watcher) ForceRefresh() {
 
 func (w *Watcher) refresh(emit func(msg any)) {
 	next := map[string]state.Snapshot{}
-	for _, repo := range w.cfg.EnabledRepos() {
+	for _, repo := range w.enabled {
 		snaps, err := w.gh.FetchOpenPRs(repo)
 		if err != nil {
 			emit(ErrMsg{Err: err})
@@ -124,8 +140,12 @@ func (w *Watcher) refresh(emit func(msg any)) {
 	}
 
 	for _, ev := range state.Diff(w.prev, next) {
+		if opened, ok := ev.(state.PROpened); ok && w.quiet[repoOfKey(opened.Key)] {
+			continue
+		}
 		emit(EventMsg{Event: ev})
 	}
+	w.quiet = nil
 	now := time.Now()
 	stallAfter := time.Duration(w.cfg.StallAfterMinutes) * time.Minute
 	w.trackRequests(next, now, stallAfter, emit)
@@ -183,6 +203,37 @@ func (w *Watcher) trackRequests(next map[string]state.Snapshot, now time.Time, s
 			delete(w.stallAlerted, tk)
 		}
 	}
+}
+
+// applyRepos swaps the watched set: drops state for repos switched off
+// (silently — their PRs didn't "close") and marks newly-enabled repos quiet
+// so their existing PRs don't fire "opened" events.
+func (w *Watcher) applyRepos(names []string) {
+	oldSet := map[string]bool{}
+	for _, r := range w.enabled {
+		oldSet[r] = true
+	}
+	newSet := map[string]bool{}
+	w.quiet = map[string]bool{}
+	for _, r := range names {
+		newSet[r] = true
+		if !oldSet[r] {
+			w.quiet[r] = true
+		}
+	}
+	for key := range w.prev {
+		if !newSet[repoOfKey(key)] {
+			delete(w.prev, key)
+		}
+	}
+	w.enabled = names
+}
+
+func repoOfKey(key string) string {
+	if i := strings.LastIndex(key, "#"); i >= 0 {
+		return key[:i]
+	}
+	return key
 }
 
 func reviewAdvanced(prev, next state.Snapshot, bot state.Bot) bool {

@@ -2,6 +2,7 @@
 package config
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -106,4 +107,95 @@ func (c Config) EnabledRepos() []string {
 		}
 	}
 	return names
+}
+
+// SetRepoEnabled flips one repo's enabled flag in the config file, editing
+// the YAML node tree in place so comments and everything else in the file
+// survive the write.
+func SetRepoEnabled(name string, enabled bool) error {
+	path, err := Path()
+	if err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return fmt.Errorf("parsing %s: %w", path, err)
+	}
+	if len(doc.Content) == 0 {
+		return fmt.Errorf("%s: empty config", path)
+	}
+
+	seq := findMapValue(doc.Content[0], "repos")
+	if seq == nil || seq.Kind != yaml.SequenceNode {
+		return fmt.Errorf("%s: no repos list found", path)
+	}
+	if !toggleRepoNode(seq, name, enabled) {
+		return fmt.Errorf("%s: repo %q not found", path, name)
+	}
+
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(&doc); err != nil {
+		return err
+	}
+	enc.Close()
+	return os.WriteFile(path, buf.Bytes(), 0o644)
+}
+
+func findMapValue(mapping *yaml.Node, key string) *yaml.Node {
+	if mapping.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(mapping.Content); i += 2 {
+		if mapping.Content[i].Value == key {
+			return mapping.Content[i+1]
+		}
+	}
+	return nil
+}
+
+func toggleRepoNode(seq *yaml.Node, name string, enabled bool) bool {
+	boolNode := func(v bool) *yaml.Node {
+		return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: fmt.Sprintf("%t", v)}
+	}
+	for _, item := range seq.Content {
+		switch item.Kind {
+		case yaml.ScalarNode:
+			// Bare "owner/name" form; enabling is a no-op, disabling
+			// converts it to the mapping form, keeping its comments.
+			if item.Value != name {
+				continue
+			}
+			if !enabled {
+				head, line, foot := item.HeadComment, item.LineComment, item.FootComment
+				*item = yaml.Node{Kind: yaml.MappingNode, Content: []*yaml.Node{
+					{Kind: yaml.ScalarNode, Value: "name"},
+					{Kind: yaml.ScalarNode, Value: name},
+					{Kind: yaml.ScalarNode, Value: "enabled"},
+					boolNode(false),
+				}}
+				item.HeadComment, item.LineComment, item.FootComment = head, line, foot
+			}
+			return true
+		case yaml.MappingNode:
+			nameNode := findMapValue(item, "name")
+			if nameNode == nil || nameNode.Value != name {
+				continue
+			}
+			if enabledNode := findMapValue(item, "enabled"); enabledNode != nil {
+				enabledNode.Tag = "!!bool"
+				enabledNode.Value = fmt.Sprintf("%t", enabled)
+			} else {
+				item.Content = append(item.Content,
+					&yaml.Node{Kind: yaml.ScalarNode, Value: "enabled"}, boolNode(enabled))
+			}
+			return true
+		}
+	}
+	return false
 }

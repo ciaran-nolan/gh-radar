@@ -9,14 +9,23 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/ciaran-nolan/gh-radar/internal/config"
 	"github.com/ciaran-nolan/gh-radar/internal/ghapi"
 	"github.com/ciaran-nolan/gh-radar/internal/state"
 	"github.com/ciaran-nolan/gh-radar/internal/watch"
 )
 
-// headerLines is how many lines sit above the first PR row (app header,
-// column names, separator); used to map mouse clicks to rows.
-const headerLines = 3
+// Screens.
+const (
+	screenBoard = iota
+	screenRepos
+)
+
+// Lines above the first row on each screen; used to map clicks to rows.
+const (
+	boardHeaderLines = 3 // app header, column names, separator
+	reposHeaderLines = 2 // header, separator
+)
 
 // maxLogLines shown in the footer event log.
 const maxLogLines = 4
@@ -29,10 +38,12 @@ type Model struct {
 	width  int
 	height int
 
+	screen     int
+	repoCursor int
+
+	cfg     config.Config
 	gh      *ghapi.Client
 	watcher *watch.Watcher
-	// Premium requests one Copilot review costs; drives the spend counter.
-	copilotReqPerReview int
 
 	lastChecked time.Time // most recent heartbeat
 	lastUpdated time.Time // most recent board re-fetch
@@ -41,8 +52,8 @@ type Model struct {
 	started bool
 }
 
-func New(gh *ghapi.Client, watcher *watch.Watcher, copilotReqPerReview int) Model {
-	return Model{gh: gh, watcher: watcher, copilotReqPerReview: copilotReqPerReview}
+func New(gh *ghapi.Client, watcher *watch.Watcher, cfg config.Config) Model {
+	return Model{gh: gh, watcher: watcher, cfg: cfg}
 }
 
 func (m Model) Init() tea.Cmd { return nil }
@@ -80,50 +91,99 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.KeyPressMsg:
-		switch msg.String() {
-		case "q", "ctrl+c":
-			return m, tea.Quit
-		case "j", "down":
-			return m.moveCursor(1), nil
-		case "k", "up":
-			return m.moveCursor(-1), nil
-		case "enter", "o":
-			return m, m.openSelected()
-		case "c":
-			return m, m.requestCopilot()
-		case "r":
-			m.pushLog("refresh requested…")
-			m.watcher.ForceRefresh()
-			return m, nil
+		if m.screen == screenRepos {
+			return m.updateRepos(msg)
 		}
-		return m, nil
+		return m.updateBoard(msg)
 
 	case tea.MouseClickMsg:
-		if msg.Button == tea.MouseLeft {
-			if idx := msg.Y - headerLines; idx >= 0 && idx < len(m.rows) {
-				m.cursor = idx
+		if msg.Button != tea.MouseLeft {
+			return m, nil
+		}
+		if m.screen == screenRepos {
+			if idx := msg.Y - reposHeaderLines; idx >= 0 && idx < len(m.cfg.Repos) {
+				m.repoCursor = idx
+				m.toggleRepo()
 			}
+		} else if idx := msg.Y - boardHeaderLines; idx >= 0 && idx < len(m.rows) {
+			m.cursor = idx
 		}
 		return m, nil
 
 	case tea.MouseWheelMsg:
+		delta := 0
 		switch msg.Button {
 		case tea.MouseWheelUp:
-			return m.moveCursor(-1), nil
+			delta = -1
 		case tea.MouseWheelDown:
-			return m.moveCursor(1), nil
+			delta = 1
+		}
+		if m.screen == screenRepos {
+			m.repoCursor = clamp(m.repoCursor+delta, len(m.cfg.Repos))
+		} else {
+			m.cursor = clamp(m.cursor+delta, len(m.rows))
 		}
 		return m, nil
 	}
 	return m, nil
 }
 
-func (m Model) moveCursor(delta int) Model {
-	if len(m.rows) == 0 {
-		return m
+func (m Model) updateBoard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "q", "ctrl+c":
+		return m, tea.Quit
+	case "j", "down":
+		m.cursor = clamp(m.cursor+1, len(m.rows))
+	case "k", "up":
+		m.cursor = clamp(m.cursor-1, len(m.rows))
+	case "enter", "o":
+		return m, m.openSelected()
+	case "c":
+		return m, m.requestCopilot()
+	case "r":
+		m.pushLog("refresh requested…")
+		m.watcher.ForceRefresh()
+	case "R":
+		m.screen = screenRepos
 	}
-	m.cursor = min(max(m.cursor+delta, 0), len(m.rows)-1)
-	return m
+	return m, nil
+}
+
+func (m Model) updateRepos(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "q", "ctrl+c":
+		return m, tea.Quit
+	case "j", "down":
+		m.repoCursor = clamp(m.repoCursor+1, len(m.cfg.Repos))
+	case "k", "up":
+		m.repoCursor = clamp(m.repoCursor-1, len(m.cfg.Repos))
+	case "space", "enter":
+		m.toggleRepo()
+	case "R", "esc":
+		m.screen = screenBoard
+	}
+	return m, nil
+}
+
+// toggleRepo flips the repo under the cursor, persists it to the config
+// file, and points the watcher at the new set.
+func (m *Model) toggleRepo() {
+	if m.repoCursor >= len(m.cfg.Repos) {
+		return
+	}
+	rc := &m.cfg.Repos[m.repoCursor]
+	rc.Enabled = !rc.Enabled
+	if err := config.SetRepoEnabled(rc.Name, rc.Enabled); err != nil {
+		rc.Enabled = !rc.Enabled // config file is the source of truth
+		m.pushLog("config write failed: " + err.Error())
+		return
+	}
+	onOff := "off"
+	if rc.Enabled {
+		onOff = "on"
+	}
+	m.pushLog(fmt.Sprintf("%s switched %s (saved to config)", rc.Name, onOff))
+	m.watcher.UpdateRepos(m.cfg.EnabledRepos())
 }
 
 func (m Model) openSelected() tea.Cmd {
@@ -160,4 +220,11 @@ func (m *Model) pushLog(line string) {
 	if len(m.logs) > maxLogLines {
 		m.logs = m.logs[len(m.logs)-maxLogLines:]
 	}
+}
+
+func clamp(v, n int) int {
+	if n == 0 {
+		return 0
+	}
+	return min(max(v, 0), n-1)
 }

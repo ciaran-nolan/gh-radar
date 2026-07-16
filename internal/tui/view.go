@@ -31,11 +31,27 @@ const (
 )
 
 func (m Model) View() tea.View {
-	var b strings.Builder
 	width := m.width
 	if width <= 0 {
 		width = 100
 	}
+
+	var body string
+	if m.screen == screenRepos {
+		body = m.reposView(width)
+	} else {
+		body = m.boardView(width)
+	}
+
+	v := tea.NewView(body)
+	v.AltScreen = true
+	v.MouseMode = tea.MouseModeCellMotion
+	v.WindowTitle = "gh-radar"
+	return v
+}
+
+func (m Model) boardView(width int) string {
+	var b strings.Builder
 	repoW, titleW := m.flexWidths(width)
 
 	// App header with liveness feedback: when the board last changed and
@@ -45,7 +61,7 @@ func (m Model) View() tea.View {
 		header += dimStyle.Render(fmt.Sprintf(" %d open PRs", len(m.rows)))
 		if runs := m.copilotRuns(); runs > 0 {
 			header += dimStyle.Render(fmt.Sprintf(" · copilot spend: %d reviews ≈ %d req",
-				runs, runs*m.copilotReqPerReview))
+				runs, runs*m.cfg.CopilotReqPerReview))
 		}
 		if !m.lastUpdated.IsZero() {
 			header += dimStyle.Render(" · updated " + m.lastUpdated.Format("15:04:05"))
@@ -67,19 +83,49 @@ func (m Model) View() tea.View {
 		b.WriteString(m.renderRow(i, row, repoW, titleW) + "\n")
 	}
 
+	b.WriteString(m.footer(width,
+		" q quit · j/k move · enter open · c request copilot · r refresh · R repos"))
+	return b.String()
+}
+
+// reposView lists configured repos with on/off toggles that write back to
+// the config file.
+func (m Model) reposView(width int) string {
+	var b strings.Builder
+	b.WriteString(titleStyle.Render(" gh-radar repos ") +
+		dimStyle.Render(" toggles are saved to the config file") + "\n")
+	b.WriteString(dimStyle.Render(strings.Repeat("─", width)) + "\n")
+
+	for i, rc := range m.cfg.Repos {
+		mark := "[ ]"
+		if rc.Enabled {
+			mark = "[x]"
+		}
+		line := fmt.Sprintf(" %s %s", mark, rc.Name)
+		switch {
+		case i == m.repoCursor:
+			line = selectedStyle.Render(line)
+		case !rc.Enabled:
+			line = dimStyle.Render(line)
+		}
+		b.WriteString(line + "\n")
+	}
+
+	b.WriteString(m.footer(width,
+		" space/enter toggle · j/k move · R back to board · q quit"))
+	return b.String()
+}
+
+func (m Model) footer(width int, help string) string {
+	var b strings.Builder
 	if len(m.logs) > 0 {
 		b.WriteString(dimStyle.Render(strings.Repeat("─", width)) + "\n")
 		for _, line := range m.logs {
 			b.WriteString(dimStyle.Render(" "+line) + "\n")
 		}
 	}
-	b.WriteString(dimStyle.Render(" q quit · j/k move · enter open · c request copilot · r refresh"))
-
-	v := tea.NewView(b.String())
-	v.AltScreen = true
-	v.MouseMode = tea.MouseModeCellMotion
-	v.WindowTitle = "gh-radar"
-	return v
+	b.WriteString(dimStyle.Render(help))
+	return b.String()
 }
 
 // flexWidths sizes the repo and title columns to the window.

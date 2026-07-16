@@ -71,6 +71,7 @@ repos:
 | `enter`/`o` | open the PR in your browser |
 | `c` | request a Copilot review on the selected PR (spends Copilot quota) |
 | `r` | force refresh (logged, and reflected in the header timestamps) |
+| `R` | repos screen: toggle repos on/off (`space`/`enter`/click) — saved straight back to the config file, comments preserved |
 | `q` | quit |
 
 ## Status
