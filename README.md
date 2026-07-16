@@ -71,7 +71,7 @@ repos:
 | `enter`/`o` | open the PR in your browser |
 | `c` | request a Copilot review on the selected PR (spends Copilot quota) |
 | `r` | force refresh (logged, and reflected in the header timestamps) |
-| `R` | repos screen: toggle repos on/off (`space`/`enter`/click) — saved straight back to the config file, comments preserved |
+| `R` | repos screen: your configured repos plus **every repo your gh login can see** (100 most recently pushed, discovered automatically — no per-repo auth exists). Toggle configured repos on/off or select a discovered one to start tracking it; every change is saved straight back to the config file, comments preserved |
 | `q` | quit |
 
 ## Status

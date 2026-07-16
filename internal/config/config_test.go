@@ -79,6 +79,37 @@ func TestSetRepoEnabledRoundTrip(t *testing.T) {
 	}
 }
 
+func TestAddRepo(t *testing.T) {
+	path := writeSample(t)
+
+	if err := AddRepo("owner/delta"); err != nil {
+		t.Fatal(err)
+	}
+	// Idempotent for both existing forms and fresh adds.
+	if err := AddRepo("owner/delta"); err != nil {
+		t.Fatal(err)
+	}
+	if err := AddRepo("owner/gamma"); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Repos) != 4 {
+		t.Errorf("repo count = %d, want 4", len(cfg.Repos))
+	}
+	enabled := cfg.EnabledRepos()
+	if len(enabled) != 3 || enabled[2] != "owner/delta" {
+		t.Errorf("enabled repos = %v, want delta appended", enabled)
+	}
+	raw, _ := os.ReadFile(path)
+	if !strings.Contains(string(raw), "comment must survive") {
+		t.Errorf("config file lost comments after AddRepo:\n%s", raw)
+	}
+}
+
 func TestSetRepoEnabledUnknownRepo(t *testing.T) {
 	writeSample(t)
 	if err := SetRepoEnabled("owner/nope", true); err == nil {

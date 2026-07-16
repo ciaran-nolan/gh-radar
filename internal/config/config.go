@@ -147,6 +147,50 @@ func SetRepoEnabled(name string, enabled bool) error {
 	return os.WriteFile(path, buf.Bytes(), 0o644)
 }
 
+// AddRepo appends a repo to the config file's repos list (enabled, bare
+// string form). Idempotent: adding a repo already present is a no-op.
+func AddRepo(name string) error {
+	path, err := Path()
+	if err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return fmt.Errorf("parsing %s: %w", path, err)
+	}
+	if len(doc.Content) == 0 {
+		return fmt.Errorf("%s: empty config", path)
+	}
+	seq := findMapValue(doc.Content[0], "repos")
+	if seq == nil || seq.Kind != yaml.SequenceNode {
+		return fmt.Errorf("%s: no repos list found", path)
+	}
+	for _, item := range seq.Content {
+		if item.Kind == yaml.ScalarNode && item.Value == name {
+			return nil
+		}
+		if item.Kind == yaml.MappingNode {
+			if n := findMapValue(item, "name"); n != nil && n.Value == name {
+				return nil
+			}
+		}
+	}
+	seq.Content = append(seq.Content, &yaml.Node{Kind: yaml.ScalarNode, Value: name})
+
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(&doc); err != nil {
+		return err
+	}
+	enc.Close()
+	return os.WriteFile(path, buf.Bytes(), 0o644)
+}
+
 func findMapValue(mapping *yaml.Node, key string) *yaml.Node {
 	if mapping.Kind != yaml.MappingNode {
 		return nil

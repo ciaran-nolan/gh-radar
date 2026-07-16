@@ -32,6 +32,9 @@ const maxLogLines = 4
 
 type statusMsg string
 
+// discoveredMsg carries repos the token can see that aren't in the config.
+type discoveredMsg struct{ names []string }
+
 type Model struct {
 	rows   []state.Row
 	cursor int
@@ -40,6 +43,11 @@ type Model struct {
 
 	screen     int
 	repoCursor int
+	repoOffset int // scroll offset for the repos screen
+
+	discovered    []string // visible repos not (yet) in the config
+	discovering   bool
+	discoveryDone bool
 
 	cfg     config.Config
 	gh      *ghapi.Client
@@ -88,6 +96,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case statusMsg:
 		m.pushLog(string(msg))
+		m.discovering = false
+		return m, nil
+
+	case discoveredMsg:
+		m.discovering = false
+		m.discoveryDone = true
+		m.discovered = m.filterKnown(msg.names)
 		return m, nil
 
 	case tea.KeyPressMsg:
@@ -101,7 +116,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if m.screen == screenRepos {
-			if idx := msg.Y - reposHeaderLines; idx >= 0 && idx < len(m.cfg.Repos) {
+			if idx := m.repoOffset + msg.Y - reposHeaderLines; idx >= 0 && idx < m.repoCount() {
 				m.repoCursor = idx
 				m.toggleRepo()
 			}
@@ -119,7 +134,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			delta = 1
 		}
 		if m.screen == screenRepos {
-			m.repoCursor = clamp(m.repoCursor+delta, len(m.cfg.Repos))
+			m.repoCursor = clamp(m.repoCursor+delta, m.repoCount())
+			m.syncRepoScroll()
 		} else {
 			m.cursor = clamp(m.cursor+delta, len(m.rows))
 		}
@@ -145,6 +161,10 @@ func (m Model) updateBoard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.watcher.ForceRefresh()
 	case "R":
 		m.screen = screenRepos
+		if !m.discoveryDone && !m.discovering {
+			m.discovering = true
+			return m, m.fetchVisibleRepos()
+		}
 	}
 	return m, nil
 }
@@ -154,23 +174,83 @@ func (m Model) updateRepos(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "q", "ctrl+c":
 		return m, tea.Quit
 	case "j", "down":
-		m.repoCursor = clamp(m.repoCursor+1, len(m.cfg.Repos))
+		m.repoCursor = clamp(m.repoCursor+1, m.repoCount())
 	case "k", "up":
-		m.repoCursor = clamp(m.repoCursor-1, len(m.cfg.Repos))
+		m.repoCursor = clamp(m.repoCursor-1, m.repoCount())
 	case "space", "enter":
 		m.toggleRepo()
 	case "R", "esc":
 		m.screen = screenBoard
 	}
+	m.syncRepoScroll()
 	return m, nil
 }
 
-// toggleRepo flips the repo under the cursor, persists it to the config
-// file, and points the watcher at the new set.
+// syncRepoScroll keeps the repos-screen cursor inside the visible window.
+// Update owns the offset so mouse-click row math always agrees with what
+// the view rendered.
+func (m *Model) syncRepoScroll() {
+	visible := m.visibleRepoRows()
+	if m.repoCursor < m.repoOffset {
+		m.repoOffset = m.repoCursor
+	}
+	if m.repoCursor >= m.repoOffset+visible {
+		m.repoOffset = m.repoCursor - visible + 1
+	}
+	m.repoOffset = max(m.repoOffset, 0)
+}
+
+// repoCount is the combined length of the repos screen: configured repos
+// first, then discovered-but-untracked ones.
+func (m Model) repoCount() int { return len(m.cfg.Repos) + len(m.discovered) }
+
+func (m Model) fetchVisibleRepos() tea.Cmd {
+	gh := m.gh
+	return func() tea.Msg {
+		names, err := gh.ListVisibleRepos()
+		if err != nil {
+			return statusMsg("repo discovery failed: " + err.Error())
+		}
+		return discoveredMsg{names: names}
+	}
+}
+
+// filterKnown drops discovered repos that are already configured.
+func (m Model) filterKnown(names []string) []string {
+	known := map[string]bool{}
+	for _, rc := range m.cfg.Repos {
+		known[rc.Name] = true
+	}
+	var out []string
+	for _, n := range names {
+		if !known[n] {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// toggleRepo acts on the repo under the cursor: configured repos flip their
+// enabled flag; discovered repos get added to the config, switched on. Both
+// persist to the config file and repoint the watcher.
 func (m *Model) toggleRepo() {
-	if m.repoCursor >= len(m.cfg.Repos) {
+	if m.repoCursor >= m.repoCount() {
 		return
 	}
+	if di := m.repoCursor - len(m.cfg.Repos); di >= 0 {
+		name := m.discovered[di]
+		if err := config.AddRepo(name); err != nil {
+			m.pushLog("config write failed: " + err.Error())
+			return
+		}
+		m.cfg.Repos = append(m.cfg.Repos, config.RepoConfig{Name: name, Enabled: true})
+		m.discovered = append(m.discovered[:di], m.discovered[di+1:]...)
+		m.repoCursor = len(m.cfg.Repos) - 1 // follow the repo to its new row
+		m.pushLog(name + " added to config and switched on")
+		m.watcher.UpdateRepos(m.cfg.EnabledRepos())
+		return
+	}
+
 	rc := &m.cfg.Repos[m.repoCursor]
 	rc.Enabled = !rc.Enabled
 	if err := config.SetRepoEnabled(rc.Name, rc.Enabled); err != nil {

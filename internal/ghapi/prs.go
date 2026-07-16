@@ -203,6 +203,43 @@ func (c *Client) FetchOpenPRs(repo string) ([]state.Snapshot, error) {
 	return snaps, nil
 }
 
+const visibleReposQuery = `
+query {
+  viewer {
+    repositories(first: 100, orderBy: {field: PUSHED_AT, direction: DESC},
+      affiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER],
+      ownerAffiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER]) {
+      nodes { nameWithOwner isArchived }
+    }
+  }
+}`
+
+// ListVisibleRepos returns the 100 most recently pushed repos the token can
+// see — personal, collaborator, and approved-org — minus archived ones.
+// No per-repo setup exists: visibility here mirrors `gh repo list`.
+func (c *Client) ListVisibleRepos() ([]string, error) {
+	var resp struct {
+		Viewer struct {
+			Repositories struct {
+				Nodes []struct {
+					NameWithOwner string `json:"nameWithOwner"`
+					IsArchived    bool   `json:"isArchived"`
+				} `json:"nodes"`
+			} `json:"repositories"`
+		} `json:"viewer"`
+	}
+	if err := c.gql.Do(visibleReposQuery, nil, &resp); err != nil {
+		return nil, fmt.Errorf("listing visible repos: %w", err)
+	}
+	var names []string
+	for _, r := range resp.Viewer.Repositories.Nodes {
+		if !r.IsArchived {
+			names = append(names, r.NameWithOwner)
+		}
+	}
+	return names, nil
+}
+
 const requestReviewsMutation = `
 mutation($prID: ID!, $botIDs: [ID!]!) {
   requestReviews(input: {pullRequestId: $prID, botIds: $botIDs, union: true}) {

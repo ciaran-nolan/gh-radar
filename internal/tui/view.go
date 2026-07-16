@@ -88,32 +88,66 @@ func (m Model) boardView(width int) string {
 	return b.String()
 }
 
-// reposView lists configured repos with on/off toggles that write back to
-// the config file.
+// reposView lists configured repos (toggleable) followed by every other repo
+// the token can see (selectable to add). Scrolls to fit the window.
 func (m Model) reposView(width int) string {
 	var b strings.Builder
-	b.WriteString(titleStyle.Render(" gh-radar repos ") +
-		dimStyle.Render(" toggles are saved to the config file") + "\n")
+	subtitle := " toggles are saved to the config file"
+	if m.discovering {
+		subtitle = " discovering visible repos…"
+	}
+	b.WriteString(titleStyle.Render(" gh-radar repos ") + dimStyle.Render(subtitle) + "\n")
 	b.WriteString(dimStyle.Render(strings.Repeat("─", width)) + "\n")
 
-	for i, rc := range m.cfg.Repos {
-		mark := "[ ]"
-		if rc.Enabled {
-			mark = "[x]"
-		}
-		line := fmt.Sprintf(" %s %s", mark, rc.Name)
-		switch {
-		case i == m.repoCursor:
-			line = selectedStyle.Render(line)
-		case !rc.Enabled:
-			line = dimStyle.Render(line)
+	total := m.repoCount()
+	visible := m.visibleRepoRows()
+	offset := m.repoOffset
+
+	for i := offset; i < min(offset+visible, total); i++ {
+		var line string
+		if i < len(m.cfg.Repos) {
+			rc := m.cfg.Repos[i]
+			mark := "[ ]"
+			if rc.Enabled {
+				mark = "[x]"
+			}
+			line = fmt.Sprintf(" %s %s", mark, rc.Name)
+			if i == m.repoCursor {
+				line = selectedStyle.Render(line)
+			} else if !rc.Enabled {
+				line = dimStyle.Render(line)
+			}
+		} else {
+			name := m.discovered[i-len(m.cfg.Repos)]
+			line = fmt.Sprintf(" [ ] %s · not tracked", name)
+			if i == m.repoCursor {
+				line = selectedStyle.Render(line)
+			} else {
+				line = dimStyle.Render(line)
+			}
 		}
 		b.WriteString(line + "\n")
 	}
+	if hidden := total - min(offset+visible, total); hidden > 0 {
+		b.WriteString(dimStyle.Render(fmt.Sprintf(" … %d more below", hidden)) + "\n")
+	}
 
 	b.WriteString(m.footer(width,
-		" space/enter toggle · j/k move · R back to board · q quit"))
+		" space/enter toggle or add · j/k move · R back to board · q quit"))
 	return b.String()
+}
+
+// visibleRepoRows is how many list rows fit between header and footer.
+func (m Model) visibleRepoRows() int {
+	height := m.height
+	if height <= 0 {
+		height = 30
+	}
+	footer := 1 // help line
+	if len(m.logs) > 0 {
+		footer += len(m.logs) + 1
+	}
+	return max(height-reposHeaderLines-footer-1, 3)
 }
 
 func (m Model) footer(width int, help string) string {
