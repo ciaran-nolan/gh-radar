@@ -149,7 +149,7 @@ func (c *Client) FetchOpenPRs(repo string) ([]state.Snapshot, error) {
 			Repo:    repo,
 			Number:  pr.Number,
 			NodeID:  pr.ID,
-			Title:   pr.Title,
+			Title:   sanitizeField(pr.Title),
 			URL:     pr.URL,
 			IsDraft: pr.IsDraft,
 			HeadSHA: pr.HeadRefOid,

@@ -58,7 +58,6 @@ type Model struct {
 	gh      *ghapi.Client
 	watcher *watch.Watcher
 
-	lastChecked time.Time // most recent heartbeat
 	lastUpdated time.Time // most recent board re-fetch
 
 	refreshing   bool // a re-fetch is in flight; spinner shows while true
@@ -104,10 +103,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.spinnerFrame++
 		return m, spinTick()
-
-	case watch.CheckedMsg:
-		m.lastChecked = msg.At
-		return m, nil
 
 	case watch.EventMsg:
 		m.pushLog(msg.Event.String())

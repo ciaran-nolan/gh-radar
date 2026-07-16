@@ -93,6 +93,7 @@ type AgentView struct {
 	Comments           int // comments on the agent's latest review
 	Unresolved         int // open threads authored by the agent
 	Runs               int // reviews this agent has run on this PR (fetched window)
+	RunsLast24h        int // reviews submitted in the last 24 hours
 	ReviewsSinceCommit int // reviews submitted after the latest commit
 	NewSinceCommit     int // comments across those reviews ("true fresh")
 	LastReviewAt       time.Time
@@ -164,6 +165,9 @@ func deriveAgent(s Snapshot, bot Bot, since time.Time, now time.Time, stallAfter
 			continue
 		}
 		v.Runs++
+		if now.Sub(r.SubmittedAt) < 24*time.Hour {
+			v.RunsLast24h++
+		}
 		if r.SubmittedAt.After(s.LastCommitAt) {
 			v.ReviewsSinceCommit++
 			v.NewSinceCommit += r.Comments

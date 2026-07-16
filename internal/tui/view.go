@@ -54,26 +54,14 @@ func (m Model) boardView(width int) string {
 	var b strings.Builder
 	repoW, titleW := m.flexWidths(width)
 
-	// App header with liveness feedback: when the board last changed and
-	// when GitHub was last checked.
+	// App header: name plus a rolling 24h Copilot spend, since each review
+	// costs premium requests.
 	header := titleStyle.Render(" gh-radar ")
-	if m.started {
-		header += dimStyle.Render(fmt.Sprintf(" %d open PRs", len(m.rows)))
-		if runs := m.copilotRuns(); runs > 0 {
-			header += dimStyle.Render(fmt.Sprintf(" · copilot spend: %d reviews ≈ %d req",
-				runs, runs*m.cfg.CopilotReqPerReview))
-		}
-		if !m.lastUpdated.IsZero() {
-			header += dimStyle.Render(" · updated " + m.lastUpdated.Format("15:04:05"))
-		}
-		if !m.lastChecked.IsZero() {
-			header += dimStyle.Render(" · checked " + m.lastChecked.Format("15:04:05"))
-		}
-		if m.refreshing {
-			header += progressStyle.Render(" " + spinnerFrames[m.spinnerFrame%len(spinnerFrames)] + " refreshing")
-		}
-	} else {
+	if !m.started {
 		header += dimStyle.Render(" loading…")
+	} else if runs := m.copilotRuns(); runs > 0 {
+		header += dimStyle.Render(fmt.Sprintf("copilot spend (24hr): %d reviews ≈ %d req",
+			runs, runs*m.cfg.CopilotReqPerReview))
 	}
 	b.WriteString(header + "\n")
 
@@ -86,7 +74,12 @@ func (m Model) boardView(width int) string {
 		b.WriteString(m.renderRow(i, row, repoW, titleW) + "\n")
 	}
 
-	b.WriteString(m.footer(width,
+	// Status line above the legend: PR count with the last-updated time.
+	status := fmt.Sprintf(" %d open PRs", len(m.rows))
+	if !m.lastUpdated.IsZero() {
+		status += " · updated " + m.lastUpdated.Format("15:04:05")
+	}
+	b.WriteString(m.footer(width, status,
 		" q quit · j/k move · enter open · c request copilot · r refresh · R repos"))
 	return b.String()
 }
@@ -135,7 +128,7 @@ func (m Model) reposView(width int) string {
 		b.WriteString(dimStyle.Render(fmt.Sprintf(" … %d more below", hidden)) + "\n")
 	}
 
-	b.WriteString(m.footer(width,
+	b.WriteString(m.footer(width, "",
 		" space/enter toggle or add · j/k move · R back to board · q quit"))
 	return b.String()
 }
@@ -146,22 +139,30 @@ func (m Model) visibleRepoRows() int {
 	if height <= 0 {
 		height = 30
 	}
-	footer := 1 // help line
-	if len(m.logs) > 0 {
-		footer += len(m.logs) + 1
+	footer := 1 /*divider*/ + len(m.logs) + 1 /*legend*/
+	if m.refreshing {
+		footer++ // spinner line
 	}
-	return max(height-reposHeaderLines-footer-1, 3)
+	return max(height-reposHeaderLines-footer-2, 3) // -2: overflow hint + slack
 }
 
-func (m Model) footer(width int, help string) string {
+// footer renders the shared bottom: a divider, the event log, an optional
+// status line, the key legend, and — underneath the legend — the refresh
+// spinner while a re-fetch is running.
+func (m Model) footer(width int, status, help string) string {
 	var b strings.Builder
-	if len(m.logs) > 0 {
-		b.WriteString(dimStyle.Render(strings.Repeat("─", width)) + "\n")
-		for _, line := range m.logs {
-			b.WriteString(dimStyle.Render(" "+line) + "\n")
-		}
+	b.WriteString(dimStyle.Render(strings.Repeat("─", width)) + "\n")
+	for _, line := range m.logs {
+		b.WriteString(dimStyle.Render(" "+line) + "\n")
+	}
+	if status != "" {
+		b.WriteString(dimStyle.Render(status) + "\n")
 	}
 	b.WriteString(dimStyle.Render(help))
+	if m.refreshing {
+		b.WriteString("\n" + progressStyle.Render(
+			" "+spinnerFrames[m.spinnerFrame%len(spinnerFrames)]+" refreshing"))
+	}
 	return b.String()
 }
 
@@ -276,12 +277,16 @@ func shortRepo(full string) string {
 	return full
 }
 
+// copilotRuns totals Copilot reviews across the board in the last 24 hours.
+// It counts open watched PRs only, so it is a floor on real billing spend
+// (reviews on since-merged PRs aren't included), but it tracks the day's
+// activity you can still see.
 func (m Model) copilotRuns() int {
 	total := 0
 	for _, row := range m.rows {
 		for _, a := range row.Agents {
 			if a.Bot == state.BotCopilot {
-				total += a.Runs
+				total += a.RunsLast24h
 			}
 		}
 	}

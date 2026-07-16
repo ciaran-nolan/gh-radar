@@ -5,15 +5,17 @@ A terminal radar for AI code-review agents on your pull requests.
 If you use [GitHub Copilot code review](https://docs.github.com/en/copilot/how-tos/copilot-on-github/use-copilot-agents/copilot-code-review) and/or [CodeRabbit](https://coderabbit.ai), your review feedback arrives asynchronously — five, ten, fifteen minutes after you push. gh-radar watches every open PR across the repos you care about and chimes the moment a review lands, so you stop cycling through browser tabs asking "is it back yet? are these comments new?"
 
 ```
- gh-radar  6 open PRs · copilot spend: 12 reviews ≈ 156 req · updated 14:32:07 · checked 14:33:05
+ gh-radar  copilot spend (24hr): 12 reviews ≈ 156 req
  REPO             #     TITLE                        COPILOT              CODERABBIT
 ────────────────────────────────────────────────────────────────────────────────────
  repo            #300   Add DTC decoder              3 new · 7 open       ✓ clean
- repo            #298   Fix flaky migration          …working             no new · 1 open
+ repo            #298   Fix flaky migration          …working             commit unreviewed
  api              #87   Tighten auth flow            ✓ clean              ⚠stalled
 ────────────────────────────────────────────────────────────────────────────────────
  14:32:07  owner/repo#300: copilot review arrived — 3 comment(s)
- q quit · j/k move · enter open · c request copilot · r refresh
+ 6 open PRs · updated 14:32:07
+ q quit · j/k move · enter open · c request copilot · r refresh · R repos
+ ⠋ refreshing
 ```
 
 ## The story each row tells
