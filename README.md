@@ -9,7 +9,7 @@ If you use [GitHub Copilot code review](https://docs.github.com/en/copilot/how-t
  REPO             #     TITLE                        COPILOT              CODERABBIT
 ────────────────────────────────────────────────────────────────────────────────────
  repo            #300   Add DTC decoder              3 new · 7 open       ✓ clean
- repo            #298   Fix flaky migration          …working             commit unreviewed
+ repo            #298   Fix flaky migration          …working             idle
  api              #87   Tighten auth flow            ✓ clean              ⚠stalled
 ────────────────────────────────────────────────────────────────────────────────────
  14:32:07  owner/repo#300: copilot review arrived — 3 comment(s)
@@ -24,12 +24,14 @@ Freshness is **commit-relative**: "new" means feedback that arrived *after your 
 
 - **N new** — comments on reviews submitted since the PR's last commit (true fresh feedback)
 - **· M open** — total unresolved review threads authored by that agent
-- **✓ clean** — it reviewed your latest commit and explicitly had nothing to say
-- **✓0 new** — it re-reviewed since your last commit with nothing new, but older threads remain open
-- **commit unreviewed** — your latest commit hasn't been reviewed yet; *not* clean, just unseen
-- **unreviewed · M open** — latest commit unseen and older threads still open
+- **✓ clean** — it reviewed your latest commit and explicitly had nothing to say (merge-ready)
+- **✓0 new · M open** — it re-reviewed your latest commit with nothing new, but M threads remain open
+- **M open** — M unresolved threads; it hasn't re-reviewed your latest commit (no `✓`)
+- **idle** — reviewed an earlier commit, nothing outstanding, hasn't re-reviewed your latest push; quiet, *not* "clean" (it hasn't seen HEAD)
 - **…queued / …working** — review requested / actively reviewing (CodeRabbit's commit status)
 - **⚠stalled** — requested past the threshold with nothing back; likely errored, re-request
+
+The `✓` prefix always means "reviewed your current commit"; its absence means the agent hasn't looked at your latest push yet.
 
 Because freshness is derived from GitHub state, it clears itself when you push a fix and survives restarts — there is no local "mark as read" state.
 
@@ -73,7 +75,8 @@ repos:
 | click | select a row |
 | `enter`/`o` | open the PR in your browser |
 | `c` | request a Copilot review on the selected PR (spends Copilot quota) |
-| `r` | force refresh (logged, and reflected in the header timestamps) |
+| `r` | force refresh (a spinner shows beneath the legend while it runs) |
+| `x` | clear the notification list |
 | `R` | repos screen: your configured repos plus **every repo your gh login can see** (100 most recently pushed, discovered automatically — no per-repo auth exists). Toggle configured repos on/off or select a discovered one to start tracking it; every change is saved straight back to the config file, comments preserved |
 | `q` | quit |
 

@@ -80,7 +80,7 @@ func (m Model) boardView(width int) string {
 		status += " · updated " + m.lastUpdated.Format("15:04:05")
 	}
 	b.WriteString(m.footer(width, status,
-		" q quit · j/k move · enter open · c request copilot · r refresh · R repos"))
+		" q quit · j/k move · enter open · c copilot · r refresh · x clear · R repos"))
 	return b.String()
 }
 
@@ -248,18 +248,21 @@ func agentCell(v state.AgentView) (string, lipgloss.Style) {
 		// Fresh feedback: reviewed since the last commit, with comments.
 		return withOpen(fmt.Sprintf("%d new", v.NewSinceCommit), v.Unresolved), freshStyle
 	case v.ReviewsSinceCommit > 0 && v.Unresolved == 0:
-		// Explicit clean pass: it looked at the latest commit and had
+		// Explicit clean pass: it reviewed the latest commit and had
 		// nothing to say.
 		return "✓ clean", cleanStyle
 	case v.ReviewsSinceCommit > 0:
+		// Re-reviewed the latest commit, no new comments, older threads open.
 		return withOpen("✓0 new", v.Unresolved), openStyle
 	case v.Unresolved > 0:
-		// Latest commit not reviewed yet, older threads still open.
-		return withOpen("unreviewed", v.Unresolved), openStyle
+		// Not re-reviewed since the last commit, but threads remain open —
+		// the actionable fact is the open count, not the missing re-review.
+		return fmt.Sprintf("%d open", v.Unresolved), openStyle
 	default:
-		// Latest commit not reviewed yet, nothing outstanding — NOT the
-		// same as clean: the agent simply hasn't seen this commit.
-		return "commit unreviewed", dimStyle
+		// Reviewed an earlier commit, nothing outstanding, and hasn't
+		// re-reviewed the latest push. Quiet — not "clean" (it hasn't
+		// seen HEAD), just idle.
+		return "idle", dimStyle
 	}
 }
 

@@ -28,7 +28,7 @@ const (
 )
 
 // maxLogLines shown in the footer event log.
-const maxLogLines = 4
+const maxLogLines = 5
 
 type statusMsg string
 
@@ -176,6 +176,8 @@ func (m Model) updateBoard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, m.requestCopilot()
 	case "r":
 		m.watcher.ForceRefresh()
+	case "x":
+		m.logs = nil
 	case "R":
 		m.screen = screenRepos
 		if !m.discoveryDone && !m.discovering {
