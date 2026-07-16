@@ -9,9 +9,35 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// RepoConfig is one watched repo. In YAML it can be a bare string
+// ("owner/name", enabled) or a mapping with an enabled toggle, so repos can
+// be switched off without deleting the line.
+type RepoConfig struct {
+	Name    string
+	Enabled bool
+}
+
+func (r *RepoConfig) UnmarshalYAML(value *yaml.Node) error {
+	if value.Kind == yaml.ScalarNode {
+		r.Name = value.Value
+		r.Enabled = true
+		return nil
+	}
+	var aux struct {
+		Name    string `yaml:"name"`
+		Enabled *bool  `yaml:"enabled"`
+	}
+	if err := value.Decode(&aux); err != nil {
+		return err
+	}
+	r.Name = aux.Name
+	r.Enabled = aux.Enabled == nil || *aux.Enabled
+	return nil
+}
+
 type Config struct {
 	// Repos to watch, as "owner/name".
-	Repos []string `yaml:"repos"`
+	Repos []RepoConfig `yaml:"repos"`
 	// Seconds between notification heartbeats. GitHub's floor is 60.
 	PollIntervalSeconds int `yaml:"poll_interval_seconds"`
 	// Full re-fetch of all repos every N heartbeats, as a safety net.
@@ -62,11 +88,22 @@ func Load() (Config, error) {
 	if err := yaml.Unmarshal(raw, &cfg); err != nil {
 		return Config{}, fmt.Errorf("parsing %s: %w", path, err)
 	}
-	if len(cfg.Repos) == 0 {
-		return Config{}, fmt.Errorf("%s: no repos configured", path)
+	if len(cfg.EnabledRepos()) == 0 {
+		return Config{}, fmt.Errorf("%s: no enabled repos configured", path)
 	}
 	if cfg.PollIntervalSeconds < 60 {
 		cfg.PollIntervalSeconds = 60
 	}
 	return cfg, nil
+}
+
+// EnabledRepos returns the names of repos currently switched on.
+func (c Config) EnabledRepos() []string {
+	var names []string
+	for _, r := range c.Repos {
+		if r.Enabled {
+			names = append(names, r.Name)
+		}
+	}
+	return names
 }

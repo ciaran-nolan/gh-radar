@@ -84,14 +84,19 @@ type CommitStatus struct {
 func (s Snapshot) Key() string { return fmt.Sprintf("%s#%d", s.Repo, s.Number) }
 
 // AgentView is the derived, displayable state of one agent on one PR.
+// Freshness is commit-relative: "new" means reviews/comments that arrived
+// after the PR's latest commit, i.e. feedback the author hasn't responded
+// to with code yet.
 type AgentView struct {
-	Bot               Bot
-	Phase             Phase
-	Comments          int  // comments on the agent's latest review
-	Unresolved        int  // open threads authored by the agent
-	Runs              int  // reviews this agent has run on this PR (fetched window)
-	LastReviewAt      time.Time
-	CommitSinceReview bool // has a commit landed after the agent's last review
+	Bot                Bot
+	Phase              Phase
+	Comments           int // comments on the agent's latest review
+	Unresolved         int // open threads authored by the agent
+	Runs               int // reviews this agent has run on this PR (fetched window)
+	ReviewsSinceCommit int // reviews submitted after the latest commit
+	NewSinceCommit     int // comments across those reviews ("true fresh")
+	LastReviewAt       time.Time
+	CommitSinceReview  bool // has a commit landed after the agent's last review
 }
 
 // Row is what the TUI renders for one PR.
@@ -155,8 +160,13 @@ func deriveAgent(s Snapshot, bot Bot, since time.Time, now time.Time, stallAfter
 
 	latest := latestReview(s, bot)
 	for _, r := range s.Reviews {
-		if r.Bot == bot {
-			v.Runs++
+		if r.Bot != bot {
+			continue
+		}
+		v.Runs++
+		if r.SubmittedAt.After(s.LastCommitAt) {
+			v.ReviewsSinceCommit++
+			v.NewSinceCommit += r.Comments
 		}
 	}
 	for _, t := range s.Threads {

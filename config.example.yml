@@ -3,9 +3,12 @@
 # This file never contains credentials — authentication is borrowed from the
 # gh CLI (`gh auth login`).
 
+# Repos can be a bare "owner/name" (watched), or a mapping with an enabled
+# toggle so they can be switched off without deleting the line.
 repos:
   - your-login/your-repo
-  - your-org/another-repo
+  - name: your-org/another-repo
+    enabled: false
 
 # Seconds between notification heartbeats. GitHub's floor is 60; conditional
 # requests mean an idle heartbeat costs no API rate limit at all.

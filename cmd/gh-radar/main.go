@@ -34,15 +34,11 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	acks, err := state.LoadAcks()
-	if err != nil {
-		return err
-	}
 
 	watcher := watch.New(cfg, gh)
 	notifier := notify.Notifier{Chime: cfg.Chime, Desktop: cfg.DesktopNotify}
 
-	p := tea.NewProgram(tui.New(gh, watcher, acks, cfg.CopilotReqPerReview))
+	p := tea.NewProgram(tui.New(gh, watcher, cfg.CopilotReqPerReview))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

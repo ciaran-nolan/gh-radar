@@ -5,23 +5,30 @@ A terminal radar for AI code-review agents on your pull requests.
 If you use [GitHub Copilot code review](https://docs.github.com/en/copilot/how-tos/copilot-on-github/use-copilot-agents/copilot-code-review) and/or [CodeRabbit](https://coderabbit.ai), your review feedback arrives asynchronously — five, ten, fifteen minutes after you push. gh-radar watches every open PR across the repos you care about and chimes the moment a review lands, so you stop cycling through browser tabs asking "is it back yet? are these comments new?"
 
 ```
- gh-radar  6 open PRs
-──────────────────────────────────────────────────────────────────────
- owner/repo#300  Add DTC decoder      copilot ●3 open fresh   coderabbit ✓clean
- owner/repo#298  Fix flaky migration  copilot …working        coderabbit ●1 open ↻
- owner/api#87    Tighten auth flow    copilot ✓clean          coderabbit ✓addressed
-──────────────────────────────────────────────────────────────────────
+ gh-radar  6 open PRs · copilot spend: 12 reviews ≈ 156 req · updated 14:32:07 · checked 14:33:05
+ REPO             #     TITLE                        COPILOT              CODERABBIT
+────────────────────────────────────────────────────────────────────────────────────
+ repo            #300   Add DTC decoder              3 new · 7 open       ✓ clean
+ repo            #298   Fix flaky migration          …working             no new · 1 open
+ api              #87   Tighten auth flow            ✓ clean              ⚠stalled
+────────────────────────────────────────────────────────────────────────────────────
  14:32:07  owner/repo#300: copilot review arrived — 3 comment(s)
  q quit · j/k move · enter open · c request copilot · r refresh
 ```
 
-## What it shows, per PR and per agent
+## The story each row tells
 
-- **queued / working** — review requested (Copilot), or actively reviewing (CodeRabbit's commit status)
-- **●N open** — N unresolved review threads authored by that agent
-- **fresh** — a review arrived that you haven't looked at yet (clears automatically when you select the row)
-- **↻** — a commit has landed since that agent's last review
-- **✓addressed / ✓clean** — all its threads resolved / its latest review had zero comments
+Freshness is **commit-relative**: "new" means feedback that arrived *after your latest push* — the comments you haven't answered with code yet. Per agent:
+
+- **N new** — comments on reviews submitted since the PR's last commit (true fresh feedback)
+- **· M open** — total unresolved review threads authored by that agent
+- **✓0 new** — it re-reviewed since your last commit and had nothing new to say
+- **no new** — no review since your last commit (it hasn't looked at your latest push)
+- **✓ clean** — reviewed since your commit, zero comments, nothing unresolved
+- **…queued / …working** — review requested / actively reviewing (CodeRabbit's commit status)
+- **⚠stalled** — requested past the threshold with nothing back; likely errored, re-request
+
+Because freshness is derived from GitHub state, it clears itself when you push a fix and survives restarts — there is no local "mark as read" state.
 
 ## How it watches (and what it costs: nothing)
 
@@ -29,7 +36,7 @@ gh-radar polls GitHub's Notifications API with conditional requests: one header-
 
 ## Credentials
 
-gh-radar has none. Authentication is borrowed per-request from the [gh CLI](https://cli.github.com) via [go-gh](https://github.com/cli/go-gh) — the same keyring-backed token `gh` itself uses. The config file holds repo names and preferences only; local state (`~/.local/state/gh-radar/`) holds acknowledgement timestamps only. Nothing secret is ever written to disk by this tool, and review content is never logged.
+gh-radar has none. Authentication is borrowed per-request from the [gh CLI](https://cli.github.com) via [go-gh](https://github.com/cli/go-gh) — the same keyring-backed token `gh` itself uses. The config file holds repo names and preferences only; the tool writes no other state to disk. Nothing secret is ever stored, and review content is never logged.
 
 ## Install
 
@@ -51,22 +58,24 @@ Copy [`config.example.yml`](config.example.yml) to `~/.config/gh-radar/config.ym
 ```yaml
 repos:
   - your-login/your-repo
+  - name: your-org/another-repo
+    enabled: false          # kept in the file, not watched
 ```
 
 ## Keys & mouse
 
 | Key | Action |
 |---|---|
-| `j`/`k`, arrows, wheel | move (viewing a row acknowledges its fresh activity) |
-| click | select + acknowledge a row |
+| `j`/`k`, arrows, wheel | move |
+| click | select a row |
 | `enter`/`o` | open the PR in your browser |
-| `c` | request a Copilot review on the selected PR |
-| `r` | force refresh |
+| `c` | request a Copilot review on the selected PR (spends Copilot quota) |
+| `r` | force refresh (logged, and reflected in the header timestamps) |
 | `q` | quit |
 
 ## Status
 
-Early scaffold. Roadmap: stalled-review detection (requested but never returned), per-PR Copilot spend counter, optional push latency via `gh webhook forward`, and an adapter that hands fresh comments to an agent session in [herdr](https://herdr.dev).
+Working early version. Roadmap: viewport scrolling for tall boards, optional push latency via `gh webhook forward`, and an adapter that hands fresh comments to an agent session in [herdr](https://herdr.dev).
 
 ## License
 

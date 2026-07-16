@@ -19,6 +19,11 @@ type (
 	SnapshotMsg struct{ Rows []state.Row }
 	// EventMsg carries one state transition (chime-worthy or log-worthy).
 	EventMsg struct{ Event state.Event }
+	// CheckedMsg reports each heartbeat, so the UI can show it's alive.
+	CheckedMsg struct {
+		At      time.Time
+		Changed bool
+	}
 	// ErrMsg carries a transient failure; the loop keeps running.
 	ErrMsg struct{ Err error }
 )
@@ -74,6 +79,7 @@ func (w *Watcher) Run(ctx context.Context, emit func(msg any)) {
 				emit(ErrMsg{Err: err})
 				continue
 			}
+			emit(CheckedMsg{At: time.Now(), Changed: changed})
 			// Reconciliation: even with no notification, re-fetch
 			// occasionally so nothing can stay stale forever.
 			if changed || ticks%w.cfg.ReconcileEveryTicks == 0 {
@@ -99,7 +105,7 @@ func (w *Watcher) ForceRefresh() {
 
 func (w *Watcher) refresh(emit func(msg any)) {
 	next := map[string]state.Snapshot{}
-	for _, repo := range w.cfg.Repos {
+	for _, repo := range w.cfg.EnabledRepos() {
 		snaps, err := w.gh.FetchOpenPRs(repo)
 		if err != nil {
 			emit(ErrMsg{Err: err})

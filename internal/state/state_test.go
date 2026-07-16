@@ -63,6 +63,35 @@ func TestDeriveRunsCounting(t *testing.T) {
 	}
 }
 
+func TestDeriveCommitRelativeFreshness(t *testing.T) {
+	lastCommit := t0.Add(-1 * time.Hour)
+	s := Snapshot{
+		Repo: "o/r", Number: 1, LastCommitAt: lastCommit,
+		Reviews: []Review{
+			// Before the commit: addressed by it, not fresh.
+			{Bot: BotCopilot, SubmittedAt: lastCommit.Add(-30 * time.Minute), Comments: 5},
+			// After the commit: true fresh feedback.
+			{Bot: BotCopilot, SubmittedAt: lastCommit.Add(10 * time.Minute), Comments: 2},
+			{Bot: BotCopilot, SubmittedAt: lastCommit.Add(20 * time.Minute), Comments: 1},
+		},
+		Threads: []Thread{
+			{Bot: BotCopilot, Resolved: false},
+			{Bot: BotCopilot, Resolved: false},
+			{Bot: BotCopilot, Resolved: true},
+		},
+	}
+	v := Derive(s, nil, t0, 10*time.Minute).Agents[0]
+	if v.ReviewsSinceCommit != 2 {
+		t.Errorf("ReviewsSinceCommit = %d, want 2", v.ReviewsSinceCommit)
+	}
+	if v.NewSinceCommit != 3 {
+		t.Errorf("NewSinceCommit = %d, want 3", v.NewSinceCommit)
+	}
+	if v.Unresolved != 2 {
+		t.Errorf("Unresolved = %d, want 2", v.Unresolved)
+	}
+}
+
 func TestDiffReviewArrived(t *testing.T) {
 	prev := map[string]Snapshot{
 		"o/r#1": {Repo: "o/r", Number: 1},

@@ -14,9 +14,9 @@ import (
 	"github.com/ciaran-nolan/gh-radar/internal/watch"
 )
 
-// headerLines is how many lines sit above the first PR row; used to map
-// mouse clicks to rows.
-const headerLines = 2
+// headerLines is how many lines sit above the first PR row (app header,
+// column names, separator); used to map mouse clicks to rows.
+const headerLines = 3
 
 // maxLogLines shown in the footer event log.
 const maxLogLines = 4
@@ -29,18 +29,20 @@ type Model struct {
 	width  int
 	height int
 
-	acks    *state.AckStore
 	gh      *ghapi.Client
 	watcher *watch.Watcher
 	// Premium requests one Copilot review costs; drives the spend counter.
 	copilotReqPerReview int
 
+	lastChecked time.Time // most recent heartbeat
+	lastUpdated time.Time // most recent board re-fetch
+
 	logs    []string
 	started bool
 }
 
-func New(gh *ghapi.Client, watcher *watch.Watcher, acks *state.AckStore, copilotReqPerReview int) Model {
-	return Model{gh: gh, watcher: watcher, acks: acks, copilotReqPerReview: copilotReqPerReview}
+func New(gh *ghapi.Client, watcher *watch.Watcher, copilotReqPerReview int) Model {
+	return Model{gh: gh, watcher: watcher, copilotReqPerReview: copilotReqPerReview}
 }
 
 func (m Model) Init() tea.Cmd { return nil }
@@ -55,9 +57,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case watch.SnapshotMsg:
 		m.rows = msg.Rows
 		m.started = true
+		m.lastUpdated = time.Now()
 		if m.cursor >= len(m.rows) {
 			m.cursor = max(0, len(m.rows)-1)
 		}
+		return m, nil
+
+	case watch.CheckedMsg:
+		m.lastChecked = msg.At
 		return m, nil
 
 	case watch.EventMsg:
@@ -75,7 +82,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyPressMsg:
 		switch msg.String() {
 		case "q", "ctrl+c":
-			_ = m.acks.Save()
 			return m, tea.Quit
 		case "j", "down":
 			return m.moveCursor(1), nil
@@ -86,6 +92,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "c":
 			return m, m.requestCopilot()
 		case "r":
+			m.pushLog("refresh requested…")
 			m.watcher.ForceRefresh()
 			return m, nil
 		}
@@ -95,7 +102,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.Button == tea.MouseLeft {
 			if idx := msg.Y - headerLines; idx >= 0 && idx < len(m.rows) {
 				m.cursor = idx
-				m.ack()
 			}
 		}
 		return m, nil
@@ -117,17 +123,7 @@ func (m Model) moveCursor(delta int) Model {
 		return m
 	}
 	m.cursor = min(max(m.cursor+delta, 0), len(m.rows)-1)
-	// Landing on a row counts as viewing it: fresh activity is acknowledged.
-	m.ack()
 	return m
-}
-
-func (m *Model) ack() {
-	if m.cursor < len(m.rows) {
-		row := m.rows[m.cursor]
-		m.acks.Mark(fmt.Sprintf("%s#%d", row.Repo, row.Number))
-		_ = m.acks.Save()
-	}
 }
 
 func (m Model) openSelected() tea.Cmd {

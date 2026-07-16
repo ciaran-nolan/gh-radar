@@ -15,40 +15,60 @@ var (
 	dimStyle      = lipgloss.NewStyle().Faint(true)
 	selectedStyle = lipgloss.NewStyle().Reverse(true)
 
-	phaseStyles = map[state.Phase]lipgloss.Style{
-		state.PhaseIdle:        lipgloss.NewStyle().Faint(true),
-		state.PhaseRequested:   lipgloss.NewStyle().Foreground(lipgloss.Blue),
-		state.PhaseWorking:     lipgloss.NewStyle().Foreground(lipgloss.Blue).Bold(true),
-		state.PhaseStalled:     lipgloss.NewStyle().Foreground(lipgloss.Red).Bold(true),
-		state.PhaseOutstanding: lipgloss.NewStyle().Foreground(lipgloss.Yellow),
-		state.PhaseAddressed:   lipgloss.NewStyle().Foreground(lipgloss.Cyan),
-		state.PhaseClean:       lipgloss.NewStyle().Foreground(lipgloss.Green),
-	}
-	freshStyle = lipgloss.NewStyle().Foreground(lipgloss.Magenta).Bold(true)
+	freshStyle    = lipgloss.NewStyle().Foreground(lipgloss.Magenta).Bold(true)
+	openStyle     = lipgloss.NewStyle().Foreground(lipgloss.Yellow)
+	progressStyle = lipgloss.NewStyle().Foreground(lipgloss.Blue).Bold(true)
+	stalledStyle  = lipgloss.NewStyle().Foreground(lipgloss.Red).Bold(true)
+	cleanStyle    = lipgloss.NewStyle().Foreground(lipgloss.Green)
+)
+
+// Column widths. Repo and title flex with the window; the rest are fixed.
+const (
+	numWidth   = 5
+	agentWidth = 19
+	colGap     = "  "
+	minTitleW  = 16
 )
 
 func (m Model) View() tea.View {
 	var b strings.Builder
+	width := m.width
+	if width <= 0 {
+		width = 100
+	}
+	repoW, titleW := m.flexWidths(width)
 
+	// App header with liveness feedback: when the board last changed and
+	// when GitHub was last checked.
 	header := titleStyle.Render(" gh-radar ")
 	if m.started {
 		header += dimStyle.Render(fmt.Sprintf(" %d open PRs", len(m.rows)))
 		if runs := m.copilotRuns(); runs > 0 {
-			header += dimStyle.Render(fmt.Sprintf(" · copilot spend: %d reviews ≈ %d premium req",
+			header += dimStyle.Render(fmt.Sprintf(" · copilot spend: %d reviews ≈ %d req",
 				runs, runs*m.copilotReqPerReview))
+		}
+		if !m.lastUpdated.IsZero() {
+			header += dimStyle.Render(" · updated " + m.lastUpdated.Format("15:04:05"))
+		}
+		if !m.lastChecked.IsZero() {
+			header += dimStyle.Render(" · checked " + m.lastChecked.Format("15:04:05"))
 		}
 	} else {
 		header += dimStyle.Render(" loading…")
 	}
 	b.WriteString(header + "\n")
-	b.WriteString(dimStyle.Render(strings.Repeat("─", max(m.width, 20))) + "\n")
+
+	// Column headers + separator.
+	b.WriteString(dimStyle.Render(m.formatLine(
+		"REPO", "#", "TITLE", "COPILOT", "CODERABBIT", repoW, titleW)) + "\n")
+	b.WriteString(dimStyle.Render(strings.Repeat("─", width)) + "\n")
 
 	for i, row := range m.rows {
-		b.WriteString(m.renderRow(i, row) + "\n")
+		b.WriteString(m.renderRow(i, row, repoW, titleW) + "\n")
 	}
 
 	if len(m.logs) > 0 {
-		b.WriteString(dimStyle.Render(strings.Repeat("─", max(m.width, 20))) + "\n")
+		b.WriteString(dimStyle.Render(strings.Repeat("─", width)) + "\n")
 		for _, line := range m.logs {
 			b.WriteString(dimStyle.Render(" "+line) + "\n")
 		}
@@ -62,68 +82,109 @@ func (m Model) View() tea.View {
 	return v
 }
 
-func (m Model) renderRow(i int, row state.Row) string {
-	key := fmt.Sprintf("%s#%d", row.Repo, row.Number)
+// flexWidths sizes the repo and title columns to the window.
+func (m Model) flexWidths(width int) (repoW, titleW int) {
+	repoW = 8
+	for _, row := range m.rows {
+		if l := len(shortRepo(row.Repo)); l > repoW {
+			repoW = l
+		}
+	}
+	repoW = min(repoW, 24)
+	fixed := repoW + numWidth + 2*agentWidth + 4*len(colGap) + 1
+	titleW = max(width-fixed, minTitleW)
+	return repoW, titleW
+}
 
-	left := fmt.Sprintf(" %-38s", truncate(fmt.Sprintf("%s  %s", key, row.Title), 38))
+// formatLeft renders the repo / number / title segment at fixed widths.
+func formatLeft(repo, num, title string, repoW, titleW int) string {
+	return fmt.Sprintf(" %-*s%s%*s%s%-*s",
+		repoW, truncate(repo, repoW), colGap,
+		numWidth, truncate(num, numWidth), colGap,
+		titleW, truncate(title, titleW))
+}
+
+func (m Model) formatLine(repo, num, title, cop, cr string, repoW, titleW int) string {
+	return formatLeft(repo, num, title, repoW, titleW) +
+		colGap + pad(cop, agentWidth) +
+		colGap + pad(cr, agentWidth)
+}
+
+func (m Model) renderRow(i int, row state.Row, repoW, titleW int) string {
+	copCell, copStyle := agentCell(agentFor(row, state.BotCopilot))
+	crCell, crStyle := agentCell(agentFor(row, state.BotCodeRabbit))
+
+	title := row.Title
+	if row.IsDraft {
+		title = "[draft] " + title
+	}
+	repo, num := shortRepo(row.Repo), fmt.Sprintf("#%d", row.Number)
+
+	// Selected rows render plain text under reverse video, so per-cell
+	// colours don't fight the highlight.
+	if i == m.cursor {
+		return selectedStyle.Render(m.formatLine(repo, num, title, copCell, crCell, repoW, titleW))
+	}
+
+	left := formatLeft(repo, num, title, repoW, titleW)
 	if row.IsDraft {
 		left = dimStyle.Render(left)
 	}
-
-	var cells []string
-	for _, agent := range row.Agents {
-		cells = append(cells, m.renderAgent(key, agent))
-	}
-	line := left + "  " + strings.Join(cells, "  ")
-
-	if i == m.cursor {
-		return selectedStyle.Render(line)
-	}
-	return line
+	return left +
+		colGap + copStyle.Render(pad(copCell, agentWidth)) +
+		colGap + crStyle.Render(pad(crCell, agentWidth))
 }
 
-// renderAgent shows one agent's phase, e.g. "copilot ●3 fresh ↻".
-func (m Model) renderAgent(key string, v state.AgentView) string {
-	style, ok := phaseStyles[v.Phase]
-	if !ok {
-		style = dimStyle
+func agentFor(row state.Row, bot state.Bot) state.AgentView {
+	for _, a := range row.Agents {
+		if a.Bot == bot {
+			return a
+		}
 	}
-
-	label := fmt.Sprintf("%s %s", v.Bot, phaseGlyph(v))
-	// Spend visibility: each Copilot run costs premium requests, so show
-	// how many rounds this PR has consumed.
-	if v.Bot == state.BotCopilot && v.Runs > 0 {
-		label += fmt.Sprintf(" ×%d", v.Runs)
-	}
-	if m.acks.Fresh(key, v) {
-		label += " fresh"
-		style = freshStyle
-	}
-	if v.CommitSinceReview {
-		// A commit landed after this agent's last look.
-		label += " ↻"
-	}
-	return style.Render(label)
+	return state.AgentView{Bot: bot}
 }
 
-func phaseGlyph(v state.AgentView) string {
+// agentCell renders one agent's story: any new reviews since the last
+// commit (and how many comments), plus total unresolved threads.
+func agentCell(v state.AgentView) (string, lipgloss.Style) {
 	switch v.Phase {
-	case state.PhaseIdle:
-		return "–"
-	case state.PhaseRequested:
-		return "…queued"
 	case state.PhaseWorking:
-		return "…working"
+		return withOpen("…working", v.Unresolved), progressStyle
+	case state.PhaseRequested:
+		return withOpen("…queued", v.Unresolved), progressStyle
 	case state.PhaseStalled:
-		return "⚠stalled"
-	case state.PhaseOutstanding:
-		return fmt.Sprintf("●%d open", v.Unresolved)
-	case state.PhaseAddressed:
-		return "✓addressed"
-	case state.PhaseClean:
-		return "✓clean"
+		return withOpen("⚠stalled", v.Unresolved), stalledStyle
 	}
-	return "?"
+	if v.Runs == 0 {
+		return "–", dimStyle
+	}
+
+	switch {
+	case v.NewSinceCommit > 0:
+		return withOpen(fmt.Sprintf("%d new", v.NewSinceCommit), v.Unresolved), freshStyle
+	case v.ReviewsSinceCommit > 0 && v.Unresolved == 0:
+		return "✓ clean", cleanStyle
+	case v.ReviewsSinceCommit > 0:
+		return withOpen("✓0 new", v.Unresolved), openStyle
+	case v.Unresolved > 0:
+		return withOpen("no new", v.Unresolved), openStyle
+	default:
+		return "no new", dimStyle
+	}
+}
+
+func withOpen(label string, unresolved int) string {
+	if unresolved == 0 {
+		return label
+	}
+	return fmt.Sprintf("%s · %d open", label, unresolved)
+}
+
+func shortRepo(full string) string {
+	if _, name, ok := strings.Cut(full, "/"); ok {
+		return name
+	}
+	return full
 }
 
 func (m Model) copilotRuns() int {
@@ -136,6 +197,13 @@ func (m Model) copilotRuns() int {
 		}
 	}
 	return total
+}
+
+func pad(s string, n int) string {
+	if len([]rune(s)) >= n {
+		return truncate(s, n)
+	}
+	return s + strings.Repeat(" ", n-len([]rune(s)))
 }
 
 func truncate(s string, n int) string {
