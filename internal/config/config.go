@@ -18,6 +18,12 @@ type Config struct {
 	ReconcileEveryTicks int  `yaml:"reconcile_every_ticks"`
 	Chime               bool `yaml:"chime"`
 	DesktopNotify       bool `yaml:"desktop_notifications"`
+	// Minutes a requested review may sit unanswered before it is flagged
+	// as stalled.
+	StallAfterMinutes int `yaml:"stall_after_minutes"`
+	// Premium requests one Copilot code review costs (GitHub's multiplier;
+	// 13 as of June 2026). Drives the spend counter only.
+	CopilotReqPerReview int `yaml:"copilot_premium_requests_per_review"`
 }
 
 func Default() Config {
@@ -26,6 +32,8 @@ func Default() Config {
 		ReconcileEveryTicks: 10,
 		Chime:               true,
 		DesktopNotify:       true,
+		StallAfterMinutes:   10,
+		CopilotReqPerReview: 13,
 	}
 }
 

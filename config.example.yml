@@ -16,3 +16,11 @@ reconcile_every_ticks: 10
 
 chime: true
 desktop_notifications: true
+
+# Flag a requested review as stalled after this many minutes without a
+# response — Copilot can silently error and never post.
+stall_after_minutes: 10
+
+# Premium requests one Copilot code review costs (GitHub's multiplier;
+# 13 as of June 2026). Only drives the on-screen spend counter.
+copilot_premium_requests_per_review: 13

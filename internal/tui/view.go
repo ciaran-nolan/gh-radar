@@ -19,6 +19,7 @@ var (
 		state.PhaseIdle:        lipgloss.NewStyle().Faint(true),
 		state.PhaseRequested:   lipgloss.NewStyle().Foreground(lipgloss.Blue),
 		state.PhaseWorking:     lipgloss.NewStyle().Foreground(lipgloss.Blue).Bold(true),
+		state.PhaseStalled:     lipgloss.NewStyle().Foreground(lipgloss.Red).Bold(true),
 		state.PhaseOutstanding: lipgloss.NewStyle().Foreground(lipgloss.Yellow),
 		state.PhaseAddressed:   lipgloss.NewStyle().Foreground(lipgloss.Cyan),
 		state.PhaseClean:       lipgloss.NewStyle().Foreground(lipgloss.Green),
@@ -32,6 +33,10 @@ func (m Model) View() tea.View {
 	header := titleStyle.Render(" gh-radar ")
 	if m.started {
 		header += dimStyle.Render(fmt.Sprintf(" %d open PRs", len(m.rows)))
+		if runs := m.copilotRuns(); runs > 0 {
+			header += dimStyle.Render(fmt.Sprintf(" · copilot spend: %d reviews ≈ %d premium req",
+				runs, runs*m.copilotReqPerReview))
+		}
 	} else {
 		header += dimStyle.Render(" loading…")
 	}
@@ -85,6 +90,11 @@ func (m Model) renderAgent(key string, v state.AgentView) string {
 	}
 
 	label := fmt.Sprintf("%s %s", v.Bot, phaseGlyph(v))
+	// Spend visibility: each Copilot run costs premium requests, so show
+	// how many rounds this PR has consumed.
+	if v.Bot == state.BotCopilot && v.Runs > 0 {
+		label += fmt.Sprintf(" ×%d", v.Runs)
+	}
 	if m.acks.Fresh(key, v) {
 		label += " fresh"
 		style = freshStyle
@@ -104,6 +114,8 @@ func phaseGlyph(v state.AgentView) string {
 		return "…queued"
 	case state.PhaseWorking:
 		return "…working"
+	case state.PhaseStalled:
+		return "⚠stalled"
 	case state.PhaseOutstanding:
 		return fmt.Sprintf("●%d open", v.Unresolved)
 	case state.PhaseAddressed:
@@ -112,6 +124,18 @@ func phaseGlyph(v state.AgentView) string {
 		return "✓clean"
 	}
 	return "?"
+}
+
+func (m Model) copilotRuns() int {
+	total := 0
+	for _, row := range m.rows {
+		for _, a := range row.Agents {
+			if a.Bot == state.BotCopilot {
+				total += a.Runs
+			}
+		}
+	}
+	return total
 }
 
 func truncate(s string, n int) string {

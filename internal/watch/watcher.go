@@ -28,16 +28,27 @@ type Watcher struct {
 	gh        *ghapi.Client
 	prev      map[string]state.Snapshot
 	refreshCh chan struct{}
+
+	// When each pending review request was first observed, keyed
+	// "repo#num/bot". Requests already pending at startup are timed from
+	// startup, so a stall alert is at worst delayed by one threshold.
+	reqFirstSeen map[string]time.Time
+	// Stall alerts already emitted, so each stall chimes once.
+	stallAlerted map[string]bool
 }
 
 func New(cfg config.Config, gh *ghapi.Client) *Watcher {
 	return &Watcher{
-		cfg:       cfg,
-		gh:        gh,
-		prev:      map[string]state.Snapshot{},
-		refreshCh: make(chan struct{}, 1),
+		cfg:          cfg,
+		gh:           gh,
+		prev:         map[string]state.Snapshot{},
+		refreshCh:    make(chan struct{}, 1),
+		reqFirstSeen: map[string]time.Time{},
+		stallAlerted: map[string]bool{},
 	}
 }
+
+func trackKey(key string, bot state.Bot) string { return key + "/" + string(bot) }
 
 // Run polls until ctx is cancelled, calling emit for every message.
 // emit must be safe to call from this goroutine (tea.Program.Send is).
@@ -109,11 +120,14 @@ func (w *Watcher) refresh(emit func(msg any)) {
 	for _, ev := range state.Diff(w.prev, next) {
 		emit(EventMsg{Event: ev})
 	}
+	now := time.Now()
+	stallAfter := time.Duration(w.cfg.StallAfterMinutes) * time.Minute
+	w.trackRequests(next, now, stallAfter, emit)
 	w.prev = next
 
 	rows := make([]state.Row, 0, len(next))
 	for _, s := range next {
-		rows = append(rows, state.Derive(s))
+		rows = append(rows, state.Derive(s, w.requestAges(s.Key()), now, stallAfter))
 	}
 	sort.Slice(rows, func(i, j int) bool {
 		if rows[i].Repo != rows[j].Repo {
@@ -122,4 +136,71 @@ func (w *Watcher) refresh(emit func(msg any)) {
 		return rows[i].Number > rows[j].Number
 	})
 	emit(SnapshotMsg{Rows: rows})
+}
+
+// trackRequests maintains first-seen times for pending review requests and
+// emits the transitions the API can't express directly: a request that has
+// sat unanswered past the stall threshold, and a request that vanished
+// without a review (the agent errored).
+func (w *Watcher) trackRequests(next map[string]state.Snapshot, now time.Time, stallAfter time.Duration, emit func(msg any)) {
+	live := map[string]bool{}
+	for key, n := range next {
+		for _, bot := range []state.Bot{state.BotCopilot, state.BotCodeRabbit} {
+			tk := trackKey(key, bot)
+			if !n.IsRequested(bot) {
+				if _, tracked := w.reqFirstSeen[tk]; tracked {
+					if p, existed := w.prev[key]; existed && !reviewAdvanced(p, n, bot) {
+						emit(EventMsg{Event: state.RequestVanished{Key: key, Bot: bot}})
+					}
+					delete(w.reqFirstSeen, tk)
+					delete(w.stallAlerted, tk)
+				}
+				continue
+			}
+			live[tk] = true
+			since, tracked := w.reqFirstSeen[tk]
+			if !tracked {
+				w.reqFirstSeen[tk] = now
+				continue
+			}
+			if stallAfter > 0 && now.Sub(since) >= stallAfter && !w.stallAlerted[tk] {
+				w.stallAlerted[tk] = true
+				emit(EventMsg{Event: state.ReviewStalled{Key: key, Bot: bot, Since: since}})
+			}
+		}
+	}
+	// Anything tracked but no longer live belongs to a closed or merged PR
+	// (still-open PRs with a lapsed request were untracked above).
+	for tk := range w.reqFirstSeen {
+		if !live[tk] {
+			delete(w.reqFirstSeen, tk)
+			delete(w.stallAlerted, tk)
+		}
+	}
+}
+
+func reviewAdvanced(prev, next state.Snapshot, bot state.Bot) bool {
+	var pt, nt time.Time
+	for _, r := range prev.Reviews {
+		if r.Bot == bot && r.SubmittedAt.After(pt) {
+			pt = r.SubmittedAt
+		}
+	}
+	for _, r := range next.Reviews {
+		if r.Bot == bot && r.SubmittedAt.After(nt) {
+			nt = r.SubmittedAt
+		}
+	}
+	return nt.After(pt)
+}
+
+// requestAges returns the first-seen time per bot for one PR.
+func (w *Watcher) requestAges(key string) map[state.Bot]time.Time {
+	ages := map[state.Bot]time.Time{}
+	for _, bot := range []state.Bot{state.BotCopilot, state.BotCodeRabbit} {
+		if t, ok := w.reqFirstSeen[trackKey(key, bot)]; ok {
+			ages[bot] = t
+		}
+	}
+	return ages
 }

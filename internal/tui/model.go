@@ -32,13 +32,15 @@ type Model struct {
 	acks    *state.AckStore
 	gh      *ghapi.Client
 	watcher *watch.Watcher
+	// Premium requests one Copilot review costs; drives the spend counter.
+	copilotReqPerReview int
 
 	logs    []string
 	started bool
 }
 
-func New(gh *ghapi.Client, watcher *watch.Watcher, acks *state.AckStore) Model {
-	return Model{gh: gh, watcher: watcher, acks: acks}
+func New(gh *ghapi.Client, watcher *watch.Watcher, acks *state.AckStore, copilotReqPerReview int) Model {
+	return Model{gh: gh, watcher: watcher, acks: acks, copilotReqPerReview: copilotReqPerReview}
 }
 
 func (m Model) Init() tea.Cmd { return nil }

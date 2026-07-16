@@ -42,16 +42,18 @@ func run() error {
 	watcher := watch.New(cfg, gh)
 	notifier := notify.Notifier{Chime: cfg.Chime, Desktop: cfg.DesktopNotify}
 
-	p := tea.NewProgram(tui.New(gh, watcher, acks))
+	p := tea.NewProgram(tui.New(gh, watcher, acks, cfg.CopilotReqPerReview))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go watcher.Run(ctx, func(msg any) {
-		// A fresh review is the moment worth a ding; everything else
-		// just flows to the board.
+		// Ding for the moments that need a human: a review landed, or a
+		// requested review stalled/errored. Everything else just flows
+		// to the board.
 		if ev, ok := msg.(watch.EventMsg); ok {
-			if arrived, ok := ev.Event.(state.ReviewArrived); ok {
-				notifier.Announce("gh-radar", arrived.String())
+			switch ev.Event.(type) {
+			case state.ReviewArrived, state.ReviewStalled, state.RequestVanished:
+				notifier.Announce("gh-radar", ev.Event.String())
 			}
 		}
 		p.Send(msg)
