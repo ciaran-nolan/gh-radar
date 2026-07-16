@@ -22,9 +22,10 @@ Freshness is **commit-relative**: "new" means feedback that arrived *after your 
 
 - **N new** — comments on reviews submitted since the PR's last commit (true fresh feedback)
 - **· M open** — total unresolved review threads authored by that agent
-- **✓0 new** — it re-reviewed since your last commit and had nothing new to say
-- **no new** — no review since your last commit (it hasn't looked at your latest push)
-- **✓ clean** — reviewed since your commit, zero comments, nothing unresolved
+- **✓ clean** — it reviewed your latest commit and explicitly had nothing to say
+- **✓0 new** — it re-reviewed since your last commit with nothing new, but older threads remain open
+- **commit unreviewed** — your latest commit hasn't been reviewed yet; *not* clean, just unseen
+- **unreviewed · M open** — latest commit unseen and older threads still open
 - **…queued / …working** — review requested / actively reviewing (CodeRabbit's commit status)
 - **⚠stalled** — requested past the threshold with nothing back; likely errored, re-request
 

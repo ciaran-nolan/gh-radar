@@ -25,6 +25,8 @@ type (
 		At      time.Time
 		Changed bool
 	}
+	// RefreshingMsg fires when a board re-fetch starts; SnapshotMsg ends it.
+	RefreshingMsg struct{}
 	// ErrMsg carries a transient failure; the loop keeps running.
 	ErrMsg struct{ Err error }
 )
@@ -120,6 +122,7 @@ func (w *Watcher) ForceRefresh() {
 }
 
 func (w *Watcher) refresh(emit func(msg any)) {
+	emit(RefreshingMsg{})
 	next := map[string]state.Snapshot{}
 	for _, repo := range w.enabled {
 		snaps, err := w.gh.FetchOpenPRs(repo)

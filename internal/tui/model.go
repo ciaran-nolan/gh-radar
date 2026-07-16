@@ -35,6 +35,11 @@ type statusMsg string
 // discoveredMsg carries repos the token can see that aren't in the config.
 type discoveredMsg struct{ names []string }
 
+// spinnerTickMsg advances the refresh spinner while a re-fetch is running.
+type spinnerTickMsg struct{}
+
+var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+
 type Model struct {
 	rows   []state.Row
 	cursor int
@@ -56,6 +61,9 @@ type Model struct {
 	lastChecked time.Time // most recent heartbeat
 	lastUpdated time.Time // most recent board re-fetch
 
+	refreshing   bool // a re-fetch is in flight; spinner shows while true
+	spinnerFrame int
+
 	logs    []string
 	started bool
 }
@@ -76,11 +84,26 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case watch.SnapshotMsg:
 		m.rows = msg.Rows
 		m.started = true
+		m.refreshing = false
 		m.lastUpdated = time.Now()
 		if m.cursor >= len(m.rows) {
 			m.cursor = max(0, len(m.rows)-1)
 		}
 		return m, nil
+
+	case watch.RefreshingMsg:
+		if m.refreshing {
+			return m, nil // spinner loop already running
+		}
+		m.refreshing = true
+		return m, spinTick()
+
+	case spinnerTickMsg:
+		if !m.refreshing {
+			return m, nil // fetch finished; let the loop die
+		}
+		m.spinnerFrame++
+		return m, spinTick()
 
 	case watch.CheckedMsg:
 		m.lastChecked = msg.At
@@ -157,7 +180,6 @@ func (m Model) updateBoard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "c":
 		return m, m.requestCopilot()
 	case "r":
-		m.pushLog("refresh requested…")
 		m.watcher.ForceRefresh()
 	case "R":
 		m.screen = screenRepos
@@ -307,4 +329,10 @@ func clamp(v, n int) int {
 		return 0
 	}
 	return min(max(v, 0), n-1)
+}
+
+func spinTick() tea.Cmd {
+	return tea.Tick(120*time.Millisecond, func(time.Time) tea.Msg {
+		return spinnerTickMsg{}
+	})
 }

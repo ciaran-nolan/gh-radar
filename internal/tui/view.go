@@ -69,6 +69,9 @@ func (m Model) boardView(width int) string {
 		if !m.lastChecked.IsZero() {
 			header += dimStyle.Render(" · checked " + m.lastChecked.Format("15:04:05"))
 		}
+		if m.refreshing {
+			header += progressStyle.Render(" " + spinnerFrames[m.spinnerFrame%len(spinnerFrames)] + " refreshing")
+		}
 	} else {
 		header += dimStyle.Render(" loading…")
 	}
@@ -241,15 +244,21 @@ func agentCell(v state.AgentView) (string, lipgloss.Style) {
 
 	switch {
 	case v.NewSinceCommit > 0:
+		// Fresh feedback: reviewed since the last commit, with comments.
 		return withOpen(fmt.Sprintf("%d new", v.NewSinceCommit), v.Unresolved), freshStyle
 	case v.ReviewsSinceCommit > 0 && v.Unresolved == 0:
+		// Explicit clean pass: it looked at the latest commit and had
+		// nothing to say.
 		return "✓ clean", cleanStyle
 	case v.ReviewsSinceCommit > 0:
 		return withOpen("✓0 new", v.Unresolved), openStyle
 	case v.Unresolved > 0:
-		return withOpen("no new", v.Unresolved), openStyle
+		// Latest commit not reviewed yet, older threads still open.
+		return withOpen("unreviewed", v.Unresolved), openStyle
 	default:
-		return "no new", dimStyle
+		// Latest commit not reviewed yet, nothing outstanding — NOT the
+		// same as clean: the agent simply hasn't seen this commit.
+		return "commit unreviewed", dimStyle
 	}
 }
 
