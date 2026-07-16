@@ -1,0 +1,18 @@
+# gh-radar configuration.
+# Copy to ~/.config/gh-radar/config.yml (or $XDG_CONFIG_HOME/gh-radar/config.yml).
+# This file never contains credentials — authentication is borrowed from the
+# gh CLI (`gh auth login`).
+
+repos:
+  - your-login/your-repo
+  - your-org/another-repo
+
+# Seconds between notification heartbeats. GitHub's floor is 60; conditional
+# requests mean an idle heartbeat costs no API rate limit at all.
+poll_interval_seconds: 60
+
+# Full re-fetch every N heartbeats even without a notification, as a safety net.
+reconcile_every_ticks: 10
+
+chime: true
+desktop_notifications: true
