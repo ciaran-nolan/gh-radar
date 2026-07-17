@@ -92,6 +92,17 @@ type CommitStatus struct {
 	State   string
 }
 
+// RateLimit is the GraphQL API budget the server reports alongside a fetch,
+// so the watcher can back off before exhausting it.
+type RateLimit struct {
+	Remaining int
+	Limit     int
+	ResetAt   time.Time
+}
+
+// Known reports whether this holds a real reading (the zero value does not).
+func (r RateLimit) Known() bool { return r.Limit > 0 }
+
 // Key uniquely identifies a PR across repos.
 func (s Snapshot) Key() string { return fmt.Sprintf("%s#%d", s.Repo, s.Number) }
 

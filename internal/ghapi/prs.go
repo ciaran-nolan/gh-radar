@@ -13,9 +13,11 @@ import (
 // spellings GitHub uses on different API surfaces.
 const copilotReviewerNodeID = "BOT_kgDOCnlnWA"
 
-// prsPerPage is the GraphQL maximum; FetchOpenPRs pages until exhaustion so
-// busy repos can't silently drop PRs outside a fixed window.
-const prsPerPage = 100
+// prsPerPage caps PRs per query. GitHub scores a query's rate-limit cost on
+// the requested page size times the nested first: values, so this sits well
+// below the GraphQL max of 100 to keep each refresh cheap; FetchOpenPRs
+// paginates, so busy repos still aren't truncated.
+const prsPerPage = 25
 
 // Nested connections aren't paginated (that would need a follow-up query per
 // PR), so they take a fixed page size. Requested reviewers are few — the two
@@ -23,6 +25,7 @@ const prsPerPage = 100
 // rate-limit cost down; review threads take 100 to count unresolved accurately.
 var openPRsQuery = fmt.Sprintf(`
 query($owner: String!, $name: String!, $cursor: String) {
+  rateLimit { limit remaining resetAt }
   repository(owner: $owner, name: $name) {
     pullRequests(states: OPEN, first: %d, after: $cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
       pageInfo { hasNextPage endCursor }
@@ -130,6 +133,11 @@ type prNode struct {
 }
 
 type prQueryResponse struct {
+	RateLimit struct {
+		Limit     int       `json:"limit"`
+		Remaining int       `json:"remaining"`
+		ResetAt   time.Time `json:"resetAt"`
+	} `json:"rateLimit"`
 	Repository struct {
 		PullRequests struct {
 			PageInfo struct {
@@ -143,14 +151,15 @@ type prQueryResponse struct {
 
 // FetchOpenPRs returns snapshots for every open PR in one repo, paginating
 // until the connection is exhausted.
-func (c *Client) FetchOpenPRs(ctx context.Context, repo string) ([]state.Snapshot, error) {
+func (c *Client) FetchOpenPRs(ctx context.Context, repo string) ([]state.Snapshot, state.RateLimit, error) {
 	owner, name, err := splitRepo(repo)
 	if err != nil {
-		return nil, err
+		return nil, state.RateLimit{}, err
 	}
 
 	var nodes []prNode
-	var cursor any // nil on the first page: "after" is omitted
+	var rl state.RateLimit // the last page's reading is the freshest budget
+	var cursor any         // nil on the first page: "after" is omitted
 	for {
 		var resp prQueryResponse
 		err := c.gql.DoWithContext(ctx, openPRsQuery, map[string]any{
@@ -159,7 +168,12 @@ func (c *Client) FetchOpenPRs(ctx context.Context, repo string) ([]state.Snapsho
 			"cursor": cursor,
 		}, &resp)
 		if err != nil {
-			return nil, fmt.Errorf("fetching PRs for %s: %w", repo, err)
+			return nil, state.RateLimit{}, fmt.Errorf("fetching PRs for %s: %w", repo, err)
+		}
+		rl = state.RateLimit{
+			Remaining: resp.RateLimit.Remaining,
+			Limit:     resp.RateLimit.Limit,
+			ResetAt:   resp.RateLimit.ResetAt,
 		}
 		page := resp.Repository.PullRequests
 		nodes = append(nodes, page.Nodes...)
@@ -173,7 +187,7 @@ func (c *Client) FetchOpenPRs(ctx context.Context, repo string) ([]state.Snapsho
 	for _, pr := range nodes {
 		snaps = append(snaps, snapshotFromNode(repo, pr))
 	}
-	return snaps, nil
+	return snaps, rl, nil
 }
 
 // splitRepo parses an "owner/name" repo spec, rejecting empty or

@@ -26,13 +26,23 @@ type (
 	RefreshingMsg struct{}
 	// ErrMsg carries a transient failure; the loop keeps running.
 	ErrMsg struct{ Err error }
+	// RateLimitMsg reports the GraphQL budget after a fetch. Paused is true
+	// when the watcher has suspended fetches until RateLimit.ResetAt.
+	RateLimitMsg struct {
+		RateLimit state.RateLimit
+		Paused    bool
+	}
 )
+
+// rateLimitFloor is the GraphQL budget below which the watcher stops fetching
+// until the window resets, so it can never fully exhaust the API.
+const rateLimitFloor = 200
 
 // GitHubClient is the slice of GitHub access the watcher needs. It is
 // satisfied by *ghapi.Client and defined here so tests can substitute a fake.
 type GitHubClient interface {
 	HeartbeatChanged(ctx context.Context) (changed bool, pollInterval time.Duration, err error)
-	FetchOpenPRs(ctx context.Context, repo string) ([]state.Snapshot, error)
+	FetchOpenPRs(ctx context.Context, repo string) ([]state.Snapshot, state.RateLimit, error)
 }
 
 // Watcher is the polling engine. Everything except the pending repo update
@@ -68,6 +78,10 @@ type Watcher struct {
 	reqFirstSeen map[string]time.Time
 	// Stall alerts already emitted, so each stall chimes once.
 	stallAlerted map[string]struct{}
+
+	// When the GraphQL budget ran low, fetches are suspended until this time
+	// (the reported reset); the zero value means not paused.
+	rlPausedUntil time.Time
 }
 
 // New builds a Watcher for the repos enabled in cfg.
@@ -159,11 +173,17 @@ func (w *Watcher) takePendingRepos() []string {
 }
 
 func (w *Watcher) refresh(ctx context.Context, emit func(msg any)) {
+	if now := time.Now(); w.rlPausedUntil.After(now) {
+		// Out of GraphQL budget: skip the fetch, just report the pause.
+		emit(RateLimitMsg{RateLimit: state.RateLimit{ResetAt: w.rlPausedUntil}, Paused: true})
+		return
+	}
 	emit(RefreshingMsg{})
 	next := map[string]state.Snapshot{}
 	fetched := map[string]struct{}{}
+	var rl state.RateLimit
 	for _, repo := range w.enabled {
-		snaps, err := w.gh.FetchOpenPRs(ctx, repo)
+		snaps, repoRL, err := w.gh.FetchOpenPRs(ctx, repo)
 		if err != nil {
 			emit(ErrMsg{Err: err})
 			// Keep the previous snapshots for this repo so a transient
@@ -174,6 +194,9 @@ func (w *Watcher) refresh(ctx context.Context, emit func(msg any)) {
 				}
 			}
 			continue
+		}
+		if repoRL.Known() {
+			rl = repoRL // the latest repo's reading is the freshest budget
 		}
 		fetched[repo] = struct{}{}
 		for _, s := range snaps {
@@ -213,6 +236,14 @@ func (w *Watcher) refresh(ctx context.Context, emit func(msg any)) {
 		)
 	})
 	emit(SnapshotMsg{Rows: rows})
+
+	if rl.Known() {
+		emit(RateLimitMsg{RateLimit: rl})
+		if rl.Remaining < rateLimitFloor {
+			// Suspend fetches until the window resets so we can't exhaust it.
+			w.rlPausedUntil = rl.ResetAt
+		}
+	}
 }
 
 // trackRequests maintains first-seen times for pending review requests and

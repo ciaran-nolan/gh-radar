@@ -19,17 +19,20 @@ type fakeGH struct {
 	errByRepo  map[string]error
 	changed    bool
 	pollPeriod time.Duration
+	rl         state.RateLimit
+	fetchCalls int
 }
 
 func (f *fakeGH) HeartbeatChanged(context.Context) (bool, time.Duration, error) {
 	return f.changed, f.pollPeriod, nil
 }
 
-func (f *fakeGH) FetchOpenPRs(_ context.Context, repo string) ([]state.Snapshot, error) {
+func (f *fakeGH) FetchOpenPRs(_ context.Context, repo string) ([]state.Snapshot, state.RateLimit, error) {
+	f.fetchCalls++
 	if err := f.errByRepo[repo]; err != nil {
-		return nil, err
+		return nil, state.RateLimit{}, err
 	}
-	return f.prsByRepo[repo], nil
+	return f.prsByRepo[repo], f.rl, nil
 }
 
 func newTestWatcher(gh GitHubClient, repos ...string) *Watcher {
@@ -84,6 +87,47 @@ func TestRefreshFirstSightIsNotNews(t *testing.T) {
 	opened, ok := (*events)[0].(state.PROpened)
 	if !ok || opened.Key != "o/r#3" {
 		t.Errorf("event = %+v, want PROpened o/r#3", (*events)[0])
+	}
+}
+
+// When the GraphQL budget runs below the floor, the watcher arms a pause and
+// skips fetching until the reported reset — no further FetchOpenPRs calls, and
+// a paused RateLimitMsg instead of a fresh board.
+func TestRefreshPausesWhenRateLimitLow(t *testing.T) {
+	gh := &fakeGH{
+		prsByRepo: map[string][]state.Snapshot{"o/r": {snap("o/r", 1)}},
+		// Below rateLimitFloor, reset in the real future so the pause holds.
+		rl: state.RateLimit{Remaining: 5, Limit: 5000, ResetAt: time.Now().Add(time.Hour)},
+	}
+	w := newTestWatcher(gh, "o/r")
+
+	var paused bool
+	snapshots := 0
+	emit := func(msg any) {
+		switch m := msg.(type) {
+		case SnapshotMsg:
+			snapshots++
+		case RateLimitMsg:
+			paused = paused || m.Paused
+		}
+	}
+
+	// First refresh reads the low budget and arms the pause.
+	w.refresh(context.Background(), emit)
+	if gh.fetchCalls != 1 || snapshots != 1 {
+		t.Fatalf("first refresh: fetches=%d snapshots=%d, want 1/1", gh.fetchCalls, snapshots)
+	}
+
+	// While paused, a refresh must skip the fetch and report the pause.
+	w.refresh(context.Background(), emit)
+	if gh.fetchCalls != 1 {
+		t.Errorf("paused refresh fetched again (%d calls); it should skip", gh.fetchCalls)
+	}
+	if snapshots != 1 {
+		t.Errorf("paused refresh emitted a new snapshot (%d total)", snapshots)
+	}
+	if !paused {
+		t.Error("no paused RateLimitMsg emitted while over budget")
 	}
 }
 

@@ -97,6 +97,9 @@ type Model struct {
 
 	logs    []string
 	started bool
+
+	rateLimit state.RateLimit // latest GraphQL budget, shown in the footer
+	rlPaused  bool            // fetches suspended until rateLimit.ResetAt
 }
 
 // New builds a Model from the GitHub client, watcher, and config.
@@ -147,6 +150,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case watch.ErrMsg:
 		m.pushLog("error: " + msg.Err.Error())
+		return m, nil
+
+	case watch.RateLimitMsg:
+		m.rateLimit = msg.RateLimit
+		m.rlPaused = msg.Paused
 		return m, nil
 
 	case statusMsg:

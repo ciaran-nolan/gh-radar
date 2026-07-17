@@ -88,6 +88,7 @@ func (m Model) boardView(width int) string {
 	if !m.lastUpdated.IsZero() {
 		status += " · updated " + m.lastUpdated.Format("15:04:05")
 	}
+	status += m.rateLimitStatus()
 	b.WriteString(m.footer(width, status,
 		" q quit · j/k move · enter open · c copilot · r refresh · x clear · R repos"))
 	return b.String()
@@ -305,6 +306,18 @@ func shortRepo(full string) string {
 		return name
 	}
 	return full
+}
+
+// rateLimitStatus is the footer's GraphQL-budget segment: the remaining count,
+// or a paused warning when the watcher has backed off until the window resets.
+func (m Model) rateLimitStatus() string {
+	if m.rlPaused {
+		return " · ⚠ API budget spent — paused until " + m.rateLimit.ResetAt.Local().Format("15:04")
+	}
+	if m.rateLimit.Known() {
+		return fmt.Sprintf(" · api %d/%d", m.rateLimit.Remaining, m.rateLimit.Limit)
+	}
+	return ""
 }
 
 // copilotRuns totals Copilot reviews across the board in the last 24 hours.
