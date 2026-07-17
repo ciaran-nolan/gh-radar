@@ -72,8 +72,8 @@ func notificationScript(title, body string) string {
 // corrupt the TUI frame. A silent no-op where there's no /dev/tty (Windows).
 func ringBell() {
 	if tty, err := os.OpenFile("/dev/tty", os.O_WRONLY, 0); err == nil {
-		fmt.Fprint(tty, "\a")
-		tty.Close()
+		_, _ = fmt.Fprint(tty, "\a")
+		_ = tty.Close()
 	}
 }
 
@@ -82,6 +82,7 @@ func ringBell() {
 // child can't live forever. It reports whether the process started.
 func spawn(name string, args ...string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), notifyTimeout)
+	// #nosec G204 -- name is a constant absolute path; args are constants or %q-escaped; no shell is involved
 	cmd := exec.CommandContext(ctx, name, args...)
 	if err := cmd.Start(); err != nil {
 		cancel()

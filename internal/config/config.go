@@ -110,7 +110,7 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := os.ReadFile(path) // #nosec G304 -- path is the tool's own config location from Path(), never user-supplied
 	if err != nil {
 		return Config{}, err
 	}
@@ -189,7 +189,7 @@ func editConfig(mutate func(repos *yaml.Node) error) error {
 	if err != nil {
 		return err
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := os.ReadFile(path) // #nosec G304 -- path is the tool's own config location from Path(), never user-supplied
 	if err != nil {
 		return err
 	}
@@ -233,18 +233,19 @@ func writeFileAtomic(path string, data []byte) error {
 		return err
 	}
 	tmpName := tmp.Name()
+	// On any failure before the rename, discard the temp file. Cleanup errors
+	// are deliberately ignored — the original error is the one worth returning.
+	cleanup := func() { _ = tmp.Close(); _ = os.Remove(tmpName) }
 	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		os.Remove(tmpName)
+		cleanup()
 		return err
 	}
 	if err := tmp.Chmod(perm); err != nil {
-		tmp.Close()
-		os.Remove(tmpName)
+		cleanup()
 		return err
 	}
 	if err := tmp.Close(); err != nil {
-		os.Remove(tmpName)
+		_ = os.Remove(tmpName)
 		return err
 	}
 	return os.Rename(tmpName, path)
