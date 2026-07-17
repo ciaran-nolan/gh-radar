@@ -5,6 +5,7 @@ go 1.26.2
 require (
 	charm.land/bubbletea/v2 v2.0.8
 	charm.land/lipgloss/v2 v2.0.5
+	github.com/cli/browser v1.3.0
 	github.com/cli/go-gh/v2 v2.13.0
 	gopkg.in/yaml.v3 v3.0.1
 )

@@ -30,7 +30,7 @@ A `✓` always means "reviewed your current commit." State is derived from GitHu
 
 ## Install
 
-Requires [Go](https://go.dev) and the [gh CLI](https://cli.github.com), authenticated (`gh auth login`). gh-radar borrows gh's token per request and stores no credentials of its own.
+Requires [Go](https://go.dev) and the [gh CLI](https://cli.github.com), authenticated (`gh auth login`). gh-radar borrows gh's token once at startup and stores no credentials of its own. Desktop notifications are macOS-only; everywhere else a terminal bell sounds instead.
 
 ```sh
 go build -o ~/.local/bin/gh-radar ./cmd/gh-radar

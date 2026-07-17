@@ -35,7 +35,7 @@ const (
 func (m Model) View() tea.View {
 	width := m.width
 	if width <= 0 {
-		width = 100
+		width = defaultWidth
 	}
 
 	var body string
@@ -72,8 +72,15 @@ func (m Model) boardView(width int) string {
 		"REPO", "#", "TITLE", "COPILOT", "CODERABBIT", repoW, titleW)) + "\n")
 	b.WriteString(dimStyle.Render(strings.Repeat("─", width)) + "\n")
 
-	for i, row := range m.rows {
-		b.WriteString(m.renderRow(i, row, repoW, titleW) + "\n")
+	// Rows scroll to fit the window: render only the visible slice, keeping
+	// the click-to-row math in Update valid.
+	visible := m.visibleBoardRows()
+	end := min(m.boardOffset+visible, len(m.rows))
+	for i := m.boardOffset; i < end; i++ {
+		b.WriteString(m.renderRow(i, m.rows[i], repoW, titleW) + "\n")
+	}
+	if hidden := len(m.rows) - end; hidden > 0 {
+		b.WriteString(dimStyle.Render(fmt.Sprintf(" … %d more below (j/k to scroll)", hidden)) + "\n")
 	}
 
 	// Status line above the legend: PR count with the last-updated time.
@@ -139,13 +146,26 @@ func (m Model) reposView(width int) string {
 func (m Model) visibleRepoRows() int {
 	height := m.height
 	if height <= 0 {
-		height = 30
+		height = defaultHeight
 	}
 	footer := 1 /*divider*/ + len(m.logs) + 1 /*legend*/
 	if m.refreshing {
 		footer++ // spinner line
 	}
 	return max(height-reposHeaderLines-footer-2, 3) // -2: overflow hint + slack
+}
+
+// visibleBoardRows is how many PR rows fit between header and footer.
+func (m Model) visibleBoardRows() int {
+	height := m.height
+	if height <= 0 {
+		height = defaultHeight
+	}
+	footer := 1 /*divider*/ + len(m.logs) + 1 /*status*/ + 1 /*legend*/
+	if m.refreshing {
+		footer++ // spinner line
+	}
+	return max(height-boardHeaderLines-footer-1, 3) // -1: overflow hint
 }
 
 // footer renders the shared bottom: a divider, the event log, an optional
@@ -170,24 +190,25 @@ func (m Model) footer(width int, status, help string) string {
 
 // flexWidths sizes the repo and title columns to the window.
 func (m Model) flexWidths(width int) (repoW, titleW int) {
-	repoW = 8
+	repoW = minRepoWidth
 	for _, row := range m.rows {
-		if l := len(shortRepo(row.Repo)); l > repoW {
-			repoW = l
+		if w := lipgloss.Width(shortRepo(row.Repo)); w > repoW {
+			repoW = w
 		}
 	}
-	repoW = min(repoW, 24)
+	repoW = min(repoW, maxRepoWidth)
 	fixed := repoW + numWidth + 2*agentWidth + 4*len(colGap) + 1
 	titleW = max(width-fixed, minTitleW)
 	return repoW, titleW
 }
 
 // formatLeft renders the repo / number / title segment at fixed widths.
+// Padding is display-width aware (pad/padLeft), so wide runes in a repo
+// name or title can't shove the agent columns sideways.
 func formatLeft(repo, num, title string, repoW, titleW int) string {
-	return fmt.Sprintf(" %-*s%s%*s%s%-*s",
-		repoW, truncate(repo, repoW), colGap,
-		numWidth, truncate(num, numWidth), colGap,
-		titleW, truncate(title, titleW))
+	return " " + pad(repo, repoW) + colGap +
+		padLeft(num, numWidth) + colGap +
+		pad(title, titleW)
 }
 
 func (m Model) formatLine(repo, num, title, cop, cr string, repoW, titleW int) string {
@@ -308,6 +329,15 @@ func (m Model) copilotRuns() int {
 func pad(s string, n int) string {
 	if w := lipgloss.Width(s); w < n {
 		return s + strings.Repeat(" ", n-w)
+	}
+	return truncate(s, n)
+}
+
+// padLeft left-pads s with spaces to n display columns, or truncates if it
+// is already wider — pad's right-aligned sibling.
+func padLeft(s string, n int) string {
+	if w := lipgloss.Width(s); w < n {
+		return strings.Repeat(" ", n-w) + s
 	}
 	return truncate(s, n)
 }

@@ -5,20 +5,22 @@ package tui
 import (
 	"context"
 	"fmt"
-	"os/exec"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/cli/browser"
 
 	"github.com/ciaran-nolan/gh-radar/internal/config"
-	"github.com/ciaran-nolan/gh-radar/internal/ghapi"
 	"github.com/ciaran-nolan/gh-radar/internal/state"
 	"github.com/ciaran-nolan/gh-radar/internal/watch"
 )
 
+// screen identifies which page the UI is showing.
+type screen int
+
 // Screens.
 const (
-	screenBoard = iota
+	screenBoard screen = iota
 	screenRepos
 )
 
@@ -31,23 +33,51 @@ const (
 // maxLogLines shown in the footer event log.
 const maxLogLines = 5
 
+// Layout fallbacks and bounds.
+const (
+	defaultWidth    = 100 // before the first WindowSizeMsg
+	defaultHeight   = 30
+	minRepoWidth    = 8
+	maxRepoWidth    = 24
+	spinnerInterval = 120 * time.Millisecond
+)
+
+// ghClient is the slice of GitHub access the UI needs, defined here so tests
+// can substitute a fake. Every call is bounded by the client's own timeout.
+type ghClient interface {
+	ListVisibleRepos(ctx context.Context) ([]string, error)
+	RequestCopilotReview(ctx context.Context, prNodeID string) error
+}
+
 type statusMsg string
 
 // discoveredMsg carries repos the token can see that aren't in the config.
 type discoveredMsg struct{ names []string }
 
+// discoverFailedMsg reports a repo-discovery failure. It is deliberately
+// distinct from statusMsg: only discovery outcomes may clear the
+// discovering flag, so an unrelated status line can't re-arm a duplicate
+// fetch.
+type discoverFailedMsg struct{ err error }
+
 // spinnerTickMsg advances the refresh spinner while a re-fetch is running.
-type spinnerTickMsg struct{}
+// gen identifies the spinner generation that scheduled the tick, so a stale
+// tick left over from a previous refresh can't fork a second loop.
+type spinnerTickMsg struct{ gen int }
 
 var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
+// Model is the Bubble Tea model for the radar board. Per Bubble Tea's
+// value-model idiom, Update works on a copy; the few mutating helpers take
+// pointer receivers but are only ever called on that local copy.
 type Model struct {
-	rows   []state.Row
-	cursor int
-	width  int
-	height int
+	rows        []state.Row
+	cursor      int
+	boardOffset int // scroll offset for the board screen
+	width       int
+	height      int
 
-	screen     int
+	screen     screen
 	repoCursor int
 	repoOffset int // scroll offset for the repos screen
 
@@ -56,19 +86,21 @@ type Model struct {
 	discoveryDone bool
 
 	cfg     config.Config
-	gh      *ghapi.Client
+	gh      ghClient
 	watcher *watch.Watcher
 
 	lastUpdated time.Time // most recent board re-fetch
 
 	refreshing   bool // a re-fetch is in flight; spinner shows while true
 	spinnerFrame int
+	spinnerGen   int // incremented each time the spinner loop (re)starts
 
 	logs    []string
 	started bool
 }
 
-func New(gh *ghapi.Client, watcher *watch.Watcher, cfg config.Config) Model {
+// New builds a Model from the GitHub client, watcher, and config.
+func New(gh ghClient, watcher *watch.Watcher, cfg config.Config) Model {
 	return Model{gh: gh, watcher: watcher, cfg: cfg}
 }
 
@@ -79,6 +111,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
+		m.syncBoardScroll()
+		m.syncRepoScroll()
 		return m, nil
 
 	case watch.SnapshotMsg:
@@ -89,6 +123,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.cursor >= len(m.rows) {
 			m.cursor = max(0, len(m.rows)-1)
 		}
+		m.syncBoardScroll()
 		return m, nil
 
 	case watch.RefreshingMsg:
@@ -96,14 +131,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil // spinner loop already running
 		}
 		m.refreshing = true
-		return m, spinTick()
+		m.spinnerGen++
+		return m, spinTick(m.spinnerGen)
 
 	case spinnerTickMsg:
-		if !m.refreshing {
-			return m, nil // fetch finished; let the loop die
+		if !m.refreshing || msg.gen != m.spinnerGen {
+			return m, nil // stale tick, or the fetch finished; let the loop die
 		}
 		m.spinnerFrame++
-		return m, spinTick()
+		return m, spinTick(m.spinnerGen)
 
 	case watch.EventMsg:
 		m.pushLog(msg.Event.String())
@@ -115,6 +151,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case statusMsg:
 		m.pushLog(string(msg))
+		return m, nil
+
+	case discoverFailedMsg:
+		m.pushLog("repo discovery failed: " + msg.err.Error())
 		m.discovering = false
 		return m, nil
 
@@ -135,11 +175,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if m.screen == screenRepos {
-			if idx := m.repoOffset + msg.Y - reposHeaderLines; idx >= 0 && idx < m.repoCount() {
+			// Only rows actually rendered are clickable — the "… N more
+			// below" hint line must not act on a hidden repo.
+			if idx := m.repoOffset + msg.Y - reposHeaderLines; idx >= m.repoOffset &&
+				idx < min(m.repoOffset+m.visibleRepoRows(), m.repoCount()) {
 				m.repoCursor = idx
 				m.toggleRepo()
+				m.syncRepoScroll()
 			}
-		} else if idx := msg.Y - boardHeaderLines; idx >= 0 && idx < len(m.rows) {
+		} else if idx := m.boardOffset + msg.Y - boardHeaderLines; idx >= m.boardOffset &&
+			idx < min(m.boardOffset+m.visibleBoardRows(), len(m.rows)) {
 			m.cursor = idx
 		}
 		return m, nil
@@ -157,6 +202,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.syncRepoScroll()
 		} else {
 			m.cursor = clamp(m.cursor+delta, len(m.rows))
+			m.syncBoardScroll()
 		}
 		return m, nil
 	}
@@ -169,8 +215,10 @@ func (m Model) updateBoard(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	case "j", "down":
 		m.cursor = clamp(m.cursor+1, len(m.rows))
+		m.syncBoardScroll()
 	case "k", "up":
 		m.cursor = clamp(m.cursor-1, len(m.rows))
+		m.syncBoardScroll()
 	case "enter", "o":
 		return m, m.openSelected()
 	case "c":
@@ -206,9 +254,21 @@ func (m Model) updateRepos(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// syncBoardScroll keeps the board cursor inside the visible window. Update
+// owns the offset so mouse-click row math always agrees with what the view
+// rendered.
+func (m *Model) syncBoardScroll() {
+	visible := m.visibleBoardRows()
+	if m.cursor < m.boardOffset {
+		m.boardOffset = m.cursor
+	}
+	if m.cursor >= m.boardOffset+visible {
+		m.boardOffset = m.cursor - visible + 1
+	}
+	m.boardOffset = min(max(m.boardOffset, 0), max(len(m.rows)-visible, 0))
+}
+
 // syncRepoScroll keeps the repos-screen cursor inside the visible window.
-// Update owns the offset so mouse-click row math always agrees with what
-// the view rendered.
 func (m *Model) syncRepoScroll() {
 	visible := m.visibleRepoRows()
 	if m.repoCursor < m.repoOffset {
@@ -217,7 +277,7 @@ func (m *Model) syncRepoScroll() {
 	if m.repoCursor >= m.repoOffset+visible {
 		m.repoOffset = m.repoCursor - visible + 1
 	}
-	m.repoOffset = max(m.repoOffset, 0)
+	m.repoOffset = min(max(m.repoOffset, 0), max(m.repoCount()-visible, 0))
 }
 
 // repoCount is the combined length of the repos screen: configured repos
@@ -229,7 +289,7 @@ func (m Model) fetchVisibleRepos() tea.Cmd {
 	return func() tea.Msg {
 		names, err := gh.ListVisibleRepos(context.Background())
 		if err != nil {
-			return statusMsg("repo discovery failed: " + err.Error())
+			return discoverFailedMsg{err}
 		}
 		return discoveredMsg{names: names}
 	}
@@ -237,13 +297,13 @@ func (m Model) fetchVisibleRepos() tea.Cmd {
 
 // filterKnown drops discovered repos that are already configured.
 func (m Model) filterKnown(names []string) []string {
-	known := map[string]bool{}
+	known := map[string]struct{}{}
 	for _, rc := range m.cfg.Repos {
-		known[rc.Name] = true
+		known[rc.Name] = struct{}{}
 	}
 	var out []string
 	for _, n := range names {
-		if !known[n] {
+		if _, ok := known[n]; !ok {
 			out = append(out, n)
 		}
 	}
@@ -292,7 +352,7 @@ func (m Model) openSelected() tea.Cmd {
 	}
 	url := m.rows[m.cursor].URL
 	return func() tea.Msg {
-		if err := exec.Command("open", url).Start(); err != nil {
+		if err := browser.OpenURL(url); err != nil {
 			return statusMsg("open failed: " + err.Error())
 		}
 		return statusMsg("opened " + url)
@@ -329,8 +389,8 @@ func clamp(v, n int) int {
 	return min(max(v, 0), n-1)
 }
 
-func spinTick() tea.Cmd {
-	return tea.Tick(120*time.Millisecond, func(time.Time) tea.Msg {
-		return spinnerTickMsg{}
+func spinTick(gen int) tea.Cmd {
+	return tea.Tick(spinnerInterval, func(time.Time) tea.Msg {
+		return spinnerTickMsg{gen}
 	})
 }

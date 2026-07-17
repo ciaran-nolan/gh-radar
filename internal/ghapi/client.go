@@ -5,6 +5,7 @@ package ghapi
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"time"
@@ -13,70 +14,105 @@ import (
 	"github.com/cli/go-gh/v2/pkg/auth"
 )
 
-const notificationsURL = "https://api.github.com/notifications"
+const (
+	// graphqlTimeout bounds every GraphQL call; go-gh's default client has
+	// no timeout at all, so without this a wedged connection would hang the
+	// caller forever.
+	graphqlTimeout = 30 * time.Second
+	// heartbeatTimeout bounds the cheap conditional notifications request.
+	heartbeatTimeout = 15 * time.Second
+	// apiVersion pins the REST API version for the notifications feed.
+	apiVersion = "2022-11-28"
+)
 
+// Client carries the per-process GitHub session: a GraphQL client, a small
+// REST client for the notifications heartbeat, and the host they both target.
+//
+// The GraphQL methods are safe for concurrent use. HeartbeatChanged is not:
+// it mutates conditional-request state and must be called from a single
+// goroutine (the watcher's loop, in practice).
 type Client struct {
-	gql   *api.GraphQLClient
-	http  *http.Client
-	token string
+	gql        *api.GraphQLClient
+	httpClient *http.Client
+	token      string
+	feedURL    string
 
 	// Conditional-request state for the notifications heartbeat.
 	lastModified string
-	// Server-directed minimum poll interval, when GitHub sends one.
-	PollInterval time.Duration
 }
 
+// New builds a Client from the gh CLI's credentials, targeting whichever
+// host gh is authenticated against (github.com or an Enterprise host).
 func New() (*Client, error) {
-	gql, err := api.DefaultGraphQLClient()
+	host, _ := auth.DefaultHost()
+	gql, err := api.NewGraphQLClient(api.ClientOptions{Timeout: graphqlTimeout})
 	if err != nil {
 		return nil, fmt.Errorf("gh auth not available (run `gh auth login`): %w", err)
 	}
-	token, _ := auth.TokenForHost("github.com")
+	// TokenForHost reports failure as an empty token; the empty check below
+	// is the error handling.
+	token, _ := auth.TokenForHost(host)
 	if token == "" {
-		return nil, fmt.Errorf("no GitHub token found for github.com (run `gh auth login`)")
+		return nil, fmt.Errorf("no GitHub token found for %s (run `gh auth login`)", host)
 	}
 	return &Client{
-		gql:   gql,
-		http:  &http.Client{Timeout: 15 * time.Second},
-		token: token,
+		gql:        gql,
+		httpClient: &http.Client{Timeout: heartbeatTimeout},
+		token:      token,
+		feedURL:    notificationsURL(host),
 	}, nil
+}
+
+// notificationsURL locates the REST notifications feed for host, mirroring
+// go-gh's own endpoint rules: Enterprise hosts serve REST under /api/v3,
+// everything else under api.<host>.
+func notificationsURL(host string) string {
+	if auth.IsEnterprise(host) {
+		return "https://" + host + "/api/v3/notifications"
+	}
+	return "https://api." + host + "/notifications"
 }
 
 // HeartbeatChanged makes one conditional request to the notifications feed.
 // A 304 means nothing anywhere has changed and costs no rate limit; a 200
-// means "something moved — go re-fetch and diff".
-func (c *Client) HeartbeatChanged(ctx context.Context) (bool, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, notificationsURL, nil)
+// means "something moved — go re-fetch and diff". It also reports the
+// server-directed minimum poll interval (zero when GitHub doesn't send one).
+func (c *Client) HeartbeatChanged(ctx context.Context) (changed bool, pollInterval time.Duration, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.feedURL, nil)
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", apiVersion)
 	if c.lastModified != "" {
 		req.Header.Set("If-Modified-Since", c.lastModified)
 	}
 
-	resp, err := c.http.Do(req)
+	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
 	defer resp.Body.Close()
 
 	if v := resp.Header.Get("X-Poll-Interval"); v != "" {
 		if secs, err := strconv.Atoi(v); err == nil {
-			c.PollInterval = time.Duration(secs) * time.Second
+			pollInterval = time.Duration(secs) * time.Second
 		}
 	}
 
 	switch resp.StatusCode {
 	case http.StatusNotModified:
-		return false, nil
+		return false, pollInterval, nil
 	case http.StatusOK:
+		// Drain before close so the keep-alive connection can be reused on
+		// the next tick.
+		_, _ = io.Copy(io.Discard, resp.Body)
 		if lm := resp.Header.Get("Last-Modified"); lm != "" {
 			c.lastModified = lm
 		}
-		return true, nil
+		return true, pollInterval, nil
 	default:
-		return false, fmt.Errorf("notifications heartbeat: HTTP %d", resp.StatusCode)
+		return false, pollInterval, fmt.Errorf("notifications heartbeat: HTTP %d", resp.StatusCode)
 	}
 }

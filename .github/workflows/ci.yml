@@ -1,6 +1,7 @@
 name: ci
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
@@ -22,5 +23,7 @@ jobs:
           fi
       - name: vet
         run: go vet ./...
+      - name: staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@2025.1.1 ./...
       - name: test
-        run: go test ./...
+        run: go test -race ./...

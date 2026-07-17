@@ -4,13 +4,15 @@
 package watch
 
 import (
+	"cmp"
 	"context"
-	"sort"
+	"maps"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ciaran-nolan/gh-radar/internal/config"
-	"github.com/ciaran-nolan/gh-radar/internal/ghapi"
 	"github.com/ciaran-nolan/gh-radar/internal/state"
 )
 
@@ -20,53 +22,81 @@ type (
 	SnapshotMsg struct{ Rows []state.Row }
 	// EventMsg carries one state transition (chime-worthy or log-worthy).
 	EventMsg struct{ Event state.Event }
-	// CheckedMsg reports each heartbeat, so the UI can show it's alive.
-	CheckedMsg struct {
-		At      time.Time
-		Changed bool
-	}
 	// RefreshingMsg fires when a board re-fetch starts; SnapshotMsg ends it.
 	RefreshingMsg struct{}
 	// ErrMsg carries a transient failure; the loop keeps running.
 	ErrMsg struct{ Err error }
 )
 
+// GitHubClient is the slice of GitHub access the watcher needs. It is
+// satisfied by *ghapi.Client and defined here so tests can substitute a fake.
+type GitHubClient interface {
+	HeartbeatChanged(ctx context.Context) (changed bool, pollInterval time.Duration, err error)
+	FetchOpenPRs(ctx context.Context, repo string) ([]state.Snapshot, error)
+}
+
+// Watcher is the polling engine. Everything except the pending repo update
+// is owned by the Run goroutine; all cross-goroutine influence flows through
+// refreshCh and updateCh, so the struct needs no other synchronization.
 type Watcher struct {
-	cfg       config.Config
-	gh        *ghapi.Client
+	cfg config.Config
+	gh  GitHubClient
+
 	prev      map[string]state.Snapshot
 	refreshCh chan struct{}
 
-	// Repos currently being watched; updatable at runtime from the UI.
-	enabled  []string
-	updateCh chan []string
-	// Repos whose PRs should not fire "opened" events on the next refresh
-	// (just-enabled repos aren't news).
-	quiet map[string]bool
+	// reposMu guards pendingRepos, the one field written off the Run
+	// goroutine (by UpdateRepos).
+	reposMu      sync.Mutex
+	pendingRepos []string
+	updateCh     chan struct{}
+
+	enabled []string // repos currently being watched
+	// Repos that have completed one successful fetch. A repo's existing PRs
+	// aren't news the first time we see them, so "opened" events are
+	// suppressed until a repo is warm.
+	warmed map[string]struct{}
+	// Newly-enabled repos awaiting their first successful fetch; their
+	// existing PRs aren't news either. An entry clears once the repo fetches
+	// successfully — clearing on a failed fetch would let a later success
+	// fire a storm of stale "opened" events.
+	quiet map[string]struct{}
 
 	// When each pending review request was first observed, keyed
 	// "repo#num/bot". Requests already pending at startup are timed from
 	// startup, so a stall alert is at worst delayed by one threshold.
 	reqFirstSeen map[string]time.Time
 	// Stall alerts already emitted, so each stall chimes once.
-	stallAlerted map[string]bool
+	stallAlerted map[string]struct{}
 }
 
-func New(cfg config.Config, gh *ghapi.Client) *Watcher {
+// New builds a Watcher for the repos enabled in cfg.
+func New(cfg config.Config, gh GitHubClient) *Watcher {
 	return &Watcher{
 		cfg:          cfg,
 		gh:           gh,
 		prev:         map[string]state.Snapshot{},
 		refreshCh:    make(chan struct{}, 1),
 		enabled:      cfg.EnabledRepos(),
-		updateCh:     make(chan []string, 4),
+		updateCh:     make(chan struct{}, 1),
+		warmed:       map[string]struct{}{},
+		quiet:        map[string]struct{}{},
 		reqFirstSeen: map[string]time.Time{},
-		stallAlerted: map[string]bool{},
+		stallAlerted: map[string]struct{}{},
 	}
 }
 
 // UpdateRepos swaps the watched repo set at runtime and triggers a refresh.
-func (w *Watcher) UpdateRepos(names []string) { w.updateCh <- names }
+// It never blocks the caller: rapid updates coalesce and the latest list wins.
+func (w *Watcher) UpdateRepos(names []string) {
+	w.reposMu.Lock()
+	w.pendingRepos = slices.Clone(names)
+	w.reposMu.Unlock()
+	select {
+	case w.updateCh <- struct{}{}:
+	default: // an update is already queued; the pending list covers this one
+	}
+}
 
 func trackKey(key string, bot state.Bot) string { return key + "/" + string(bot) }
 
@@ -87,25 +117,24 @@ func (w *Watcher) Run(ctx context.Context, emit func(msg any)) {
 			return
 		case <-w.refreshCh:
 			w.refresh(ctx, emit)
-		case names := <-w.updateCh:
-			w.applyRepos(names)
+		case <-w.updateCh:
+			w.applyRepos(w.takePendingRepos())
 			w.refresh(ctx, emit)
 		case <-ticker.C:
 			ticks++
-			changed, err := w.gh.HeartbeatChanged(ctx)
+			changed, pollInterval, err := w.gh.HeartbeatChanged(ctx)
 			if err != nil {
 				emit(ErrMsg{Err: err})
 				continue
 			}
-			emit(CheckedMsg{At: time.Now(), Changed: changed})
 			// Reconciliation: even with no notification, re-fetch
 			// occasionally so nothing can stay stale forever.
 			if changed || ticks%w.cfg.ReconcileEveryTicks == 0 {
 				w.refresh(ctx, emit)
 			}
 			// Respect a server-raised poll interval.
-			if w.gh.PollInterval > interval {
-				interval = w.gh.PollInterval
+			if pollInterval > interval {
+				interval = pollInterval
 				ticker.Reset(interval)
 			}
 		}
@@ -121,9 +150,18 @@ func (w *Watcher) ForceRefresh() {
 	}
 }
 
+func (w *Watcher) takePendingRepos() []string {
+	w.reposMu.Lock()
+	defer w.reposMu.Unlock()
+	names := w.pendingRepos
+	w.pendingRepos = nil
+	return names
+}
+
 func (w *Watcher) refresh(ctx context.Context, emit func(msg any)) {
 	emit(RefreshingMsg{})
 	next := map[string]state.Snapshot{}
+	fetched := map[string]struct{}{}
 	for _, repo := range w.enabled {
 		snaps, err := w.gh.FetchOpenPRs(ctx, repo)
 		if err != nil {
@@ -137,18 +175,28 @@ func (w *Watcher) refresh(ctx context.Context, emit func(msg any)) {
 			}
 			continue
 		}
+		fetched[repo] = struct{}{}
 		for _, s := range snaps {
 			next[s.Key()] = s
 		}
 	}
 
 	for _, ev := range state.Diff(w.prev, next) {
-		if opened, ok := ev.(state.PROpened); ok && w.quiet[repoOfKey(opened.Key)] {
-			continue
+		if opened, ok := ev.(state.PROpened); ok {
+			repo := repoOfKey(opened.Key)
+			if _, warm := w.warmed[repo]; !warm {
+				continue // first successful sight of this repo — not news
+			}
+			if _, hushed := w.quiet[repo]; hushed {
+				continue
+			}
 		}
 		emit(EventMsg{Event: ev})
 	}
-	w.quiet = nil
+	for repo := range fetched {
+		w.warmed[repo] = struct{}{}
+		delete(w.quiet, repo)
+	}
 	now := time.Now()
 	stallAfter := time.Duration(w.cfg.StallAfterMinutes) * time.Minute
 	w.trackRequests(next, now, stallAfter, emit)
@@ -158,11 +206,11 @@ func (w *Watcher) refresh(ctx context.Context, emit func(msg any)) {
 	for _, s := range next {
 		rows = append(rows, state.Derive(s, w.requestAges(s.Key()), now, stallAfter))
 	}
-	sort.Slice(rows, func(i, j int) bool {
-		if rows[i].Repo != rows[j].Repo {
-			return rows[i].Repo < rows[j].Repo
-		}
-		return rows[i].Number > rows[j].Number
+	slices.SortFunc(rows, func(a, b state.Row) int {
+		return cmp.Or(
+			cmp.Compare(a.Repo, b.Repo),
+			cmp.Compare(b.Number, a.Number), // newest PR first within a repo
+		)
 	})
 	emit(SnapshotMsg{Rows: rows})
 }
@@ -172,13 +220,14 @@ func (w *Watcher) refresh(ctx context.Context, emit func(msg any)) {
 // sat unanswered past the stall threshold, and a request that vanished
 // without a review (the agent errored).
 func (w *Watcher) trackRequests(next map[string]state.Snapshot, now time.Time, stallAfter time.Duration, emit func(msg any)) {
-	live := map[string]bool{}
-	for key, n := range next {
-		for _, bot := range []state.Bot{state.BotCopilot, state.BotCodeRabbit} {
+	live := map[string]struct{}{}
+	for _, key := range slices.Sorted(maps.Keys(next)) {
+		n := next[key]
+		for _, bot := range state.TrackedBots {
 			tk := trackKey(key, bot)
 			if !n.IsRequested(bot) {
 				if _, tracked := w.reqFirstSeen[tk]; tracked {
-					if p, existed := w.prev[key]; existed && !reviewAdvanced(p, n, bot) {
+					if p, existed := w.prev[key]; existed && !state.LatestSubmittedAt(n, bot).After(state.LatestSubmittedAt(p, bot)) {
 						emit(EventMsg{Event: state.RequestVanished{Key: key, Bot: bot}})
 					}
 					delete(w.reqFirstSeen, tk)
@@ -186,22 +235,24 @@ func (w *Watcher) trackRequests(next map[string]state.Snapshot, now time.Time, s
 				}
 				continue
 			}
-			live[tk] = true
+			live[tk] = struct{}{}
 			since, tracked := w.reqFirstSeen[tk]
 			if !tracked {
 				w.reqFirstSeen[tk] = now
 				continue
 			}
-			if stallAfter > 0 && now.Sub(since) >= stallAfter && !w.stallAlerted[tk] {
-				w.stallAlerted[tk] = true
-				emit(EventMsg{Event: state.ReviewStalled{Key: key, Bot: bot, Since: since}})
+			if stallAfter > 0 && now.Sub(since) >= stallAfter {
+				if _, alerted := w.stallAlerted[tk]; !alerted {
+					w.stallAlerted[tk] = struct{}{}
+					emit(EventMsg{Event: state.ReviewStalled{Key: key, Bot: bot, Waiting: now.Sub(since)}})
+				}
 			}
 		}
 	}
 	// Anything tracked but no longer live belongs to a closed or merged PR
 	// (still-open PRs with a lapsed request were untracked above).
 	for tk := range w.reqFirstSeen {
-		if !live[tk] {
+		if _, ok := live[tk]; !ok {
 			delete(w.reqFirstSeen, tk)
 			delete(w.stallAlerted, tk)
 		}
@@ -212,24 +263,33 @@ func (w *Watcher) trackRequests(next map[string]state.Snapshot, now time.Time, s
 // (silently — their PRs didn't "close") and marks newly-enabled repos quiet
 // so their existing PRs don't fire "opened" events.
 func (w *Watcher) applyRepos(names []string) {
-	oldSet := map[string]bool{}
+	oldSet := map[string]struct{}{}
 	for _, r := range w.enabled {
-		oldSet[r] = true
+		oldSet[r] = struct{}{}
 	}
-	newSet := map[string]bool{}
-	w.quiet = map[string]bool{}
+	newSet := map[string]struct{}{}
 	for _, r := range names {
-		newSet[r] = true
-		if !oldSet[r] {
-			w.quiet[r] = true
+		newSet[r] = struct{}{}
+		if _, ok := oldSet[r]; !ok {
+			w.quiet[r] = struct{}{}
 		}
 	}
 	for key := range w.prev {
-		if !newSet[repoOfKey(key)] {
+		if _, ok := newSet[repoOfKey(key)]; !ok {
 			delete(w.prev, key)
 		}
 	}
-	w.enabled = names
+	for repo := range w.warmed {
+		if _, ok := newSet[repo]; !ok {
+			delete(w.warmed, repo)
+		}
+	}
+	for repo := range w.quiet {
+		if _, ok := newSet[repo]; !ok {
+			delete(w.quiet, repo)
+		}
+	}
+	w.enabled = slices.Clone(names)
 }
 
 func repoOfKey(key string) string {
@@ -239,25 +299,10 @@ func repoOfKey(key string) string {
 	return key
 }
 
-func reviewAdvanced(prev, next state.Snapshot, bot state.Bot) bool {
-	var pt, nt time.Time
-	for _, r := range prev.Reviews {
-		if r.Bot == bot && r.SubmittedAt.After(pt) {
-			pt = r.SubmittedAt
-		}
-	}
-	for _, r := range next.Reviews {
-		if r.Bot == bot && r.SubmittedAt.After(nt) {
-			nt = r.SubmittedAt
-		}
-	}
-	return nt.After(pt)
-}
-
 // requestAges returns the first-seen time per bot for one PR.
 func (w *Watcher) requestAges(key string) map[state.Bot]time.Time {
 	ages := map[state.Bot]time.Time{}
-	for _, bot := range []state.Bot{state.BotCopilot, state.BotCodeRabbit} {
+	for _, bot := range state.TrackedBots {
 		if t, ok := w.reqFirstSeen[trackKey(key, bot)]; ok {
 			ages[bot] = t
 		}
