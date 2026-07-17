@@ -17,9 +17,10 @@ const copilotReviewerNodeID = "BOT_kgDOCnlnWA"
 // busy repos can't silently drop PRs outside a fixed window.
 const prsPerPage = 100
 
-// Nested connections can't be paginated without one follow-up query per PR,
-// so they take the maximum page size instead. A PR with more than 100
-// pending reviewers or threads is far outside the tool's intended use.
+// Nested connections aren't paginated (that would need a follow-up query per
+// PR), so they take a fixed page size. Requested reviewers are few — the two
+// bots plus the odd human — so 10 is ample and keeps the query's GraphQL
+// rate-limit cost down; review threads take 100 to count unresolved accurately.
 var openPRsQuery = fmt.Sprintf(`
 query($owner: String!, $name: String!, $cursor: String) {
   repository(owner: $owner, name: $name) {
@@ -40,7 +41,7 @@ query($owner: String!, $name: String!, $cursor: String) {
             }
           }
         }
-        reviewRequests(first: 100) {
+        reviewRequests(first: 10) {
           nodes {
             requestedReviewer {
               __typename
