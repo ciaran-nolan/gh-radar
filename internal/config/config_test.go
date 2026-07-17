@@ -116,3 +116,25 @@ func TestSetRepoEnabledUnknownRepo(t *testing.T) {
 		t.Error("expected error for unknown repo")
 	}
 }
+
+// reconcile_every_ticks is used as a divisor in the watcher, so a hand-edited
+// 0 must be clamped at load rather than crashing the loop later.
+func TestLoadClampsBadReconcileTicks(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	path := filepath.Join(dir, "gh-radar", "config.yml")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := "repos:\n  - owner/alpha\nreconcile_every_ticks: 0\n"
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ReconcileEveryTicks < 1 {
+		t.Errorf("reconcile_every_ticks = %d, want clamped to >= 1", cfg.ReconcileEveryTicks)
+	}
+}

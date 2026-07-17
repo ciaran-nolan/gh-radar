@@ -26,7 +26,9 @@ func (n Notifier) Announce(title, body string) {
 
 func (n Notifier) chime() {
 	if runtime.GOOS == "darwin" {
-		if err := exec.Command("afplay", "/System/Library/Sounds/Ping.aiff").Start(); err == nil {
+		cmd := exec.Command("afplay", "/System/Library/Sounds/Ping.aiff")
+		if cmd.Start() == nil {
+			go cmd.Wait() // reap the player instead of leaving a zombie each chime
 			return
 		}
 	}
@@ -43,5 +45,8 @@ func (n Notifier) desktop(title, body string) {
 		return
 	}
 	script := fmt.Sprintf("display notification %q with title %q", body, title)
-	_ = exec.Command("osascript", "-e", script).Start()
+	cmd := exec.Command("osascript", "-e", script)
+	if cmd.Start() == nil {
+		go cmd.Wait()
+	}
 }

@@ -76,6 +76,8 @@ func Path() (string, error) {
 	return filepath.Join(home, ".config", "gh-radar", "config.yml"), nil
 }
 
+// Load reads the config from disk and fills defaults for any unset or
+// out-of-range fields, so the rest of the program can trust the values.
 func Load() (Config, error) {
 	path, err := Path()
 	if err != nil {
@@ -94,6 +96,11 @@ func Load() (Config, error) {
 	}
 	if cfg.PollIntervalSeconds < 60 {
 		cfg.PollIntervalSeconds = 60
+	}
+	// Guard fields used as divisors/bounds so a hand-edited config can't crash
+	// the watcher (e.g. reconcile_every_ticks: 0 would divide by zero).
+	if cfg.ReconcileEveryTicks < 1 {
+		cfg.ReconcileEveryTicks = Default().ReconcileEveryTicks
 	}
 	return cfg, nil
 }

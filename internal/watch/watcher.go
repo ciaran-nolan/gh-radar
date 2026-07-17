@@ -74,7 +74,7 @@ func trackKey(key string, bot state.Bot) string { return key + "/" + string(bot)
 // emit must be safe to call from this goroutine (tea.Program.Send is).
 func (w *Watcher) Run(ctx context.Context, emit func(msg any)) {
 	// Initial load renders the board before the first heartbeat.
-	w.refresh(emit)
+	w.refresh(ctx, emit)
 
 	interval := time.Duration(w.cfg.PollIntervalSeconds) * time.Second
 	ticker := time.NewTicker(interval)
@@ -86,10 +86,10 @@ func (w *Watcher) Run(ctx context.Context, emit func(msg any)) {
 		case <-ctx.Done():
 			return
 		case <-w.refreshCh:
-			w.refresh(emit)
+			w.refresh(ctx, emit)
 		case names := <-w.updateCh:
 			w.applyRepos(names)
-			w.refresh(emit)
+			w.refresh(ctx, emit)
 		case <-ticker.C:
 			ticks++
 			changed, err := w.gh.HeartbeatChanged(ctx)
@@ -101,7 +101,7 @@ func (w *Watcher) Run(ctx context.Context, emit func(msg any)) {
 			// Reconciliation: even with no notification, re-fetch
 			// occasionally so nothing can stay stale forever.
 			if changed || ticks%w.cfg.ReconcileEveryTicks == 0 {
-				w.refresh(emit)
+				w.refresh(ctx, emit)
 			}
 			// Respect a server-raised poll interval.
 			if w.gh.PollInterval > interval {
@@ -121,11 +121,11 @@ func (w *Watcher) ForceRefresh() {
 	}
 }
 
-func (w *Watcher) refresh(emit func(msg any)) {
+func (w *Watcher) refresh(ctx context.Context, emit func(msg any)) {
 	emit(RefreshingMsg{})
 	next := map[string]state.Snapshot{}
 	for _, repo := range w.enabled {
-		snaps, err := w.gh.FetchOpenPRs(repo)
+		snaps, err := w.gh.FetchOpenPRs(ctx, repo)
 		if err != nil {
 			emit(ErrMsg{Err: err})
 			// Keep the previous snapshots for this repo so a transient

@@ -1,6 +1,7 @@
 package ghapi
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -69,12 +70,12 @@ type prQueryResponse struct {
 	Repository struct {
 		PullRequests struct {
 			Nodes []struct {
-				ID         string    `json:"id"`
-				Number     int       `json:"number"`
-				Title      string    `json:"title"`
-				URL        string    `json:"url"`
-				IsDraft    bool      `json:"isDraft"`
-				HeadRefOid string    `json:"headRefOid"`
+				ID         string `json:"id"`
+				Number     int    `json:"number"`
+				Title      string `json:"title"`
+				URL        string `json:"url"`
+				IsDraft    bool   `json:"isDraft"`
+				HeadRefOid string `json:"headRefOid"`
 				Commits    struct {
 					Nodes []struct {
 						Commit struct {
@@ -129,13 +130,13 @@ type prQueryResponse struct {
 }
 
 // FetchOpenPRs returns snapshots for every open PR in one repo.
-func (c *Client) FetchOpenPRs(repo string) ([]state.Snapshot, error) {
+func (c *Client) FetchOpenPRs(ctx context.Context, repo string) ([]state.Snapshot, error) {
 	owner, name, ok := strings.Cut(repo, "/")
 	if !ok {
 		return nil, fmt.Errorf("repo %q is not in owner/name form", repo)
 	}
 	var resp prQueryResponse
-	err := c.gql.Do(openPRsQuery, map[string]interface{}{
+	err := c.gql.DoWithContext(ctx, openPRsQuery, map[string]any{
 		"owner": owner,
 		"name":  name,
 	}, &resp)
@@ -217,7 +218,7 @@ query {
 // ListVisibleRepos returns the 100 most recently pushed repos the token can
 // see — personal, collaborator, and approved-org — minus archived ones.
 // No per-repo setup exists: visibility here mirrors `gh repo list`.
-func (c *Client) ListVisibleRepos() ([]string, error) {
+func (c *Client) ListVisibleRepos(ctx context.Context) ([]string, error) {
 	var resp struct {
 		Viewer struct {
 			Repositories struct {
@@ -228,7 +229,7 @@ func (c *Client) ListVisibleRepos() ([]string, error) {
 			} `json:"repositories"`
 		} `json:"viewer"`
 	}
-	if err := c.gql.Do(visibleReposQuery, nil, &resp); err != nil {
+	if err := c.gql.DoWithContext(ctx, visibleReposQuery, nil, &resp); err != nil {
 		return nil, fmt.Errorf("listing visible repos: %w", err)
 	}
 	var names []string
@@ -250,9 +251,9 @@ mutation($prID: ID!, $botIDs: [ID!]!) {
 // RequestCopilotReview asks Copilot to (re-)review a PR. This is the only
 // call in the tool that spends the user's Copilot quota, and it only ever
 // runs on an explicit user action.
-func (c *Client) RequestCopilotReview(prNodeID string) error {
+func (c *Client) RequestCopilotReview(ctx context.Context, prNodeID string) error {
 	var resp struct{}
-	return c.gql.Do(requestReviewsMutation, map[string]interface{}{
+	return c.gql.DoWithContext(ctx, requestReviewsMutation, map[string]any{
 		"prID":   prNodeID,
 		"botIDs": []string{copilotReviewerNodeID},
 	}, &resp)

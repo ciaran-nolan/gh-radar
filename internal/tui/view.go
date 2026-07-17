@@ -302,17 +302,31 @@ func (m Model) copilotRuns() int {
 	return total
 }
 
+// pad right-pads s with spaces to n display columns, or truncates if it is
+// already wider. Widths are measured in terminal cells, so wide runes (CJK,
+// emoji) stay aligned.
 func pad(s string, n int) string {
-	if len([]rune(s)) >= n {
-		return truncate(s, n)
+	if w := lipgloss.Width(s); w < n {
+		return s + strings.Repeat(" ", n-w)
 	}
-	return s + strings.Repeat(" ", n-len([]rune(s)))
+	return truncate(s, n)
 }
 
+// truncate shortens s to at most n display columns, adding an ellipsis when it
+// cuts. Width-aware so a two-cell rune can't overflow the column by one.
 func truncate(s string, n int) string {
-	r := []rune(s)
-	if len(r) <= n {
+	if lipgloss.Width(s) <= n {
 		return s
 	}
-	return string(r[:n-1]) + "…"
+	w := 0
+	var b strings.Builder
+	for _, r := range s {
+		rw := lipgloss.Width(string(r))
+		if w+rw > n-1 { // reserve one cell for the ellipsis
+			break
+		}
+		b.WriteRune(r)
+		w += rw
+	}
+	return b.String() + "…"
 }

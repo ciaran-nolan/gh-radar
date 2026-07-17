@@ -19,6 +19,8 @@ const (
 	BotOther      Bot = "other"
 )
 
+// IdentifyBot maps a reviewer login to a known review agent, normalising the
+// several spellings Copilot uses across API surfaces. Unknown logins are BotOther.
 func IdentifyBot(login string) Bot {
 	l := strings.TrimSuffix(strings.ToLower(login), "[bot]")
 	switch l {
@@ -96,8 +98,6 @@ type AgentView struct {
 	RunsLast24h        int // reviews submitted in the last 24 hours
 	ReviewsSinceCommit int // reviews submitted after the latest commit
 	NewSinceCommit     int // comments across those reviews ("true fresh")
-	LastReviewAt       time.Time
-	CommitSinceReview  bool // has a commit landed after the agent's last review
 }
 
 // Row is what the TUI renders for one PR.
@@ -201,8 +201,6 @@ func deriveAgent(s Snapshot, bot Bot, since time.Time, now time.Time, stallAfter
 		v.Phase = PhaseIdle
 	default:
 		v.Comments = latest.Comments
-		v.LastReviewAt = latest.SubmittedAt
-		v.CommitSinceReview = s.LastCommitAt.After(latest.SubmittedAt)
 		switch {
 		case working || requested:
 			// A re-request supersedes the old verdict.

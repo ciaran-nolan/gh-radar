@@ -3,13 +3,13 @@ package ghapi
 import "testing"
 
 func TestSanitizeField(t *testing.T) {
-	esc := string(rune(0x1b))  // ESC — ANSI / OSC introducer
-	bel := string(rune(0x07))  // BEL — OSC terminator
-	c1 := string(rune(0x85))   // NEL — a C1 control
-	cr := string(rune(0x0d))   // carriage return
-	lf := string(rune(0x0a))   // line feed
-	tab := string(rune(0x09))  // tab
-	vt := string(rune(0x0b))   // vertical tab
+	esc := string(rune(0x1b)) // ESC — ANSI / OSC introducer
+	bel := string(rune(0x07)) // BEL — OSC terminator
+	c1 := string(rune(0x85))  // NEL — a C1 control
+	cr := string(rune(0x0d))  // carriage return
+	lf := string(rune(0x0a))  // line feed
+	tab := string(rune(0x09)) // tab
+	vt := string(rune(0x0b))  // vertical tab
 
 	cases := []struct{ name, in, want string }{
 		{"plain text untouched", "Add DTC decoder (BE-70)", "Add DTC decoder (BE-70)"},

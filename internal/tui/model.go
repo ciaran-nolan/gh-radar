@@ -3,6 +3,7 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"os/exec"
 	"time"
@@ -226,7 +227,7 @@ func (m Model) repoCount() int { return len(m.cfg.Repos) + len(m.discovered) }
 func (m Model) fetchVisibleRepos() tea.Cmd {
 	gh := m.gh
 	return func() tea.Msg {
-		names, err := gh.ListVisibleRepos()
+		names, err := gh.ListVisibleRepos(context.Background())
 		if err != nil {
 			return statusMsg("repo discovery failed: " + err.Error())
 		}
@@ -305,7 +306,7 @@ func (m Model) requestCopilot() tea.Cmd {
 	row := m.rows[m.cursor]
 	gh, watcher := m.gh, m.watcher
 	return func() tea.Msg {
-		if err := gh.RequestCopilotReview(row.NodeID); err != nil {
+		if err := gh.RequestCopilotReview(context.Background(), row.NodeID); err != nil {
 			return statusMsg(fmt.Sprintf("%s#%d: copilot request failed: %v", row.Repo, row.Number, err))
 		}
 		watcher.ForceRefresh()
