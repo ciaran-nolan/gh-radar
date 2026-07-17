@@ -9,7 +9,7 @@ If you use [GitHub Copilot code review](https://docs.github.com/en/copilot/how-t
  REPO             #     TITLE                        COPILOT              CODERABBIT
 ────────────────────────────────────────────────────────────────────────────────────
  repo            #300   Add DTC decoder              3 new · 7 open       ✓ clean
- repo            #298   Fix flaky migration          …working             idle
+ repo            #298   Fix flaky migration          …working             clean (stale)
  api              #87   Tighten auth flow            ✓ clean              ⚠stalled
 ────────────────────────────────────────────────────────────────────────────────────
  14:32:07  owner/repo#300: copilot review arrived — 3 comment(s)
@@ -27,7 +27,8 @@ Freshness is **commit-relative**: "new" means feedback that arrived *after your 
 - **✓ clean** — it reviewed your latest commit and explicitly had nothing to say (merge-ready)
 - **✓0 new · M open** — it re-reviewed your latest commit with nothing new, but M threads remain open
 - **M open** — M unresolved threads; it hasn't re-reviewed your latest commit (no `✓`)
-- **idle** — reviewed an earlier commit, nothing outstanding, hasn't re-reviewed your latest push; quiet, *not* "clean" (it hasn't seen HEAD)
+- **clean (stale)** — its last review was clean, but you've pushed since; the all-clear stands but predates your latest commit (no `✓` — it hasn't seen HEAD)
+- **idle** — reviewed an earlier commit that had comments (since resolved), hasn't re-reviewed your latest push; quiet
 - **…queued / …working** — review requested / actively reviewing (CodeRabbit's commit status)
 - **⚠stalled** — requested past the threshold with nothing back; likely errored, re-request
 

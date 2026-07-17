@@ -20,6 +20,8 @@ var (
 	progressStyle = lipgloss.NewStyle().Foreground(lipgloss.Blue).Bold(true)
 	stalledStyle  = lipgloss.NewStyle().Foreground(lipgloss.Red).Bold(true)
 	cleanStyle    = lipgloss.NewStyle().Foreground(lipgloss.Green)
+	// A clean verdict that predates HEAD: same green, muted, no ✓.
+	staleCleanStyle = lipgloss.NewStyle().Foreground(lipgloss.Green).Faint(true)
 )
 
 // Column widths. Repo and title flex with the window; the rest are fixed.
@@ -258,10 +260,14 @@ func agentCell(v state.AgentView) (string, lipgloss.Style) {
 		// Not re-reviewed since the last commit, but threads remain open —
 		// the actionable fact is the open count, not the missing re-review.
 		return fmt.Sprintf("%d open", v.Unresolved), openStyle
+	case v.Comments == 0:
+		// Its last review was a clean pass, but a commit has landed since —
+		// the all-clear stands but predates HEAD. No ✓: that mark is
+		// reserved for "reviewed your current commit".
+		return "clean (stale)", staleCleanStyle
 	default:
-		// Reviewed an earlier commit, nothing outstanding, and hasn't
-		// re-reviewed the latest push. Quiet — not "clean" (it hasn't
-		// seen HEAD), just idle.
+		// Reviewed an earlier commit that had comments (since resolved),
+		// and hasn't re-reviewed the latest push. Quiet — just idle.
 		return "idle", dimStyle
 	}
 }
