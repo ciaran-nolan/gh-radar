@@ -10,8 +10,8 @@ repos:
   - name: your-org/another-repo
     enabled: false
 
-# Seconds between notification heartbeats. GitHub's floor is 60; conditional
-# requests mean an idle heartbeat costs no API rate limit at all.
+# Minimum seconds between notification heartbeats. GitHub's floor is 60.
+# gh-radar can poll more slowly to stay within the GraphQL budget.
 poll_interval_seconds: 60
 
 # Full re-fetch every N heartbeats even without a notification, as a safety net.

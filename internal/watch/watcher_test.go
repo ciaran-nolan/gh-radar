@@ -3,7 +3,9 @@ package watch
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ciaran-nolan/gh-radar/internal/config"
@@ -15,24 +17,42 @@ var t0 = time.Date(2026, 7, 16, 12, 0, 0, 0, time.UTC)
 // fakeGH is a scripted GitHubClient: per-repo snapshots or errors, and a
 // fixed heartbeat answer.
 type fakeGH struct {
-	prsByRepo  map[string][]state.Snapshot
-	errByRepo  map[string]error
-	changed    bool
-	pollPeriod time.Duration
-	rl         state.RateLimit
-	fetchCalls int
+	prsByRepo     map[string][]state.Snapshot
+	errByRepo     map[string]error
+	changed       bool
+	pollPeriod    time.Duration
+	estimateLimit atomic.Pointer[state.RateLimit]
+	refreshCost   atomic.Int32
+	estimateCalls atomic.Int32
+	watchCalls    atomic.Int32
+	fetchCalls    atomic.Int32
 }
 
 func (f *fakeGH) HeartbeatChanged(context.Context) (bool, time.Duration, error) {
+	f.watchCalls.Add(1)
 	return f.changed, f.pollPeriod, nil
 }
 
-func (f *fakeGH) FetchOpenPRs(_ context.Context, repo string) ([]state.Snapshot, state.RateLimit, error) {
-	f.fetchCalls++
-	if err := f.errByRepo[repo]; err != nil {
-		return nil, state.RateLimit{}, err
+func (f *fakeGH) EstimateRefresh(_ context.Context, repos []string) (state.RateLimit, int, error) {
+	f.estimateCalls.Add(1)
+	limit := f.estimateLimit.Load()
+	if limit == nil {
+		limit = &state.RateLimit{Remaining: 4999, Limit: 5000, ResetAt: time.Now().Add(time.Hour)}
 	}
-	return f.prsByRepo[repo], f.rl, nil
+	cost := int(f.refreshCost.Load())
+	if cost == 0 {
+		cost = 26 * len(repos)
+	}
+	return *limit, cost, nil
+}
+
+func (f *fakeGH) FetchOpenPRs(_ context.Context, repo string, limit state.RateLimit, _ int) ([]state.Snapshot, state.RateLimit, error) {
+	f.fetchCalls.Add(1)
+	if err := f.errByRepo[repo]; err != nil {
+		return nil, limit, err
+	}
+	limit.Remaining -= 26
+	return f.prsByRepo[repo], limit, nil
 }
 
 func newTestWatcher(gh GitHubClient, repos ...string) *Watcher {
@@ -71,7 +91,7 @@ func TestRefreshFirstSightIsNotNews(t *testing.T) {
 	w := newTestWatcher(gh, "o/r")
 	emit, events, snapshots := collect()
 
-	w.refresh(context.Background(), emit)
+	w.refresh(context.Background(), true, emit)
 	if len(*events) != 0 {
 		t.Fatalf("first fetch fired events: %v", *events)
 	}
@@ -80,7 +100,7 @@ func TestRefreshFirstSightIsNotNews(t *testing.T) {
 	}
 
 	gh.prsByRepo["o/r"] = append(gh.prsByRepo["o/r"], snap("o/r", 3))
-	w.refresh(context.Background(), emit)
+	w.refresh(context.Background(), true, emit)
 	if len(*events) != 1 {
 		t.Fatalf("events = %v, want just the new PR", *events)
 	}
@@ -90,45 +110,98 @@ func TestRefreshFirstSightIsNotNews(t *testing.T) {
 	}
 }
 
-// When the GraphQL budget runs below the floor, the watcher arms a pause and
-// skips fetching until the reported reset — no further FetchOpenPRs calls, and
-// a paused RateLimitMsg instead of a fresh board.
-func TestRefreshPausesWhenRateLimitLow(t *testing.T) {
-	gh := &fakeGH{
-		prsByRepo: map[string][]state.Snapshot{"o/r": {snap("o/r", 1)}},
-		// Below rateLimitFloor, reset in the real future so the pause holds.
-		rl: state.RateLimit{Remaining: 5, Limit: 5000, ResetAt: time.Now().Add(time.Hour)},
-	}
-	w := newTestWatcher(gh, "o/r")
-
-	var paused bool
-	snapshots := 0
-	emit := func(msg any) {
-		switch m := msg.(type) {
-		case SnapshotMsg:
-			snapshots++
-		case RateLimitMsg:
-			paused = paused || m.Paused
+func startTestWatcher(ctx context.Context, w *Watcher) *atomic.Pointer[RateLimitMsg] {
+	var status atomic.Pointer[RateLimitMsg]
+	go w.Run(ctx, func(msg any) {
+		if report, ok := msg.(RateLimitMsg); ok {
+			status.Store(&report)
 		}
-	}
+	})
+	return &status
+}
 
-	// First refresh reads the low budget and arms the pause.
-	w.refresh(context.Background(), emit)
-	if gh.fetchCalls != 1 || snapshots != 1 {
-		t.Fatalf("first refresh: fetches=%d snapshots=%d, want 1/1", gh.fetchCalls, snapshots)
-	}
+func TestRefreshPausesBeforeSpendingReserve(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gh := &fakeGH{prsByRepo: map[string][]state.Snapshot{"o/r": {snap("o/r", 1)}}}
+		gh.estimateLimit.Store(&state.RateLimit{Remaining: rateLimitReserve + 25, Limit: 5000, ResetAt: time.Now().Add(time.Hour)})
+		w := newTestWatcher(gh, "o/r")
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		status := startTestWatcher(ctx, w)
+		synctest.Wait()
+		if !status.Load().Paused || gh.fetchCalls.Load() != 0 {
+			t.Fatalf("initial estimate should pause refresh: status=%+v fetches=%d", status.Load(), gh.fetchCalls.Load())
+		}
+		w.ForceRefresh()
+		synctest.Wait()
+		if gh.estimateCalls.Load() != 1 || gh.fetchCalls.Load() != 0 {
+			t.Fatalf("manual refresh should respect pause: estimates=%d fetches=%d", gh.estimateCalls.Load(), gh.fetchCalls.Load())
+		}
+		gh.estimateLimit.Store(&state.RateLimit{Remaining: 4999, Limit: 5000, ResetAt: time.Now().Add(2 * time.Hour)})
+		time.Sleep(time.Hour)
+		synctest.Wait()
+		if status.Load().Paused || gh.fetchCalls.Load() != 1 || gh.watchCalls.Load() != 0 {
+			t.Fatalf("reset should refresh directly: status=%+v fetches=%d polls=%d", status.Load(), gh.fetchCalls.Load(), gh.watchCalls.Load())
+		}
+	})
+}
 
-	// While paused, a refresh must skip the fetch and report the pause.
-	w.refresh(context.Background(), emit)
-	if gh.fetchCalls != 1 {
-		t.Errorf("paused refresh fetched again (%d calls); it should skip", gh.fetchCalls)
-	}
-	if snapshots != 1 {
-		t.Errorf("paused refresh emitted a new snapshot (%d total)", snapshots)
-	}
-	if !paused {
-		t.Error("no paused RateLimitMsg emitted while over budget")
-	}
+func TestPollIntervalAdaptsToRefreshCost(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gh := &fakeGH{changed: true}
+		gh.refreshCost.Store(104)
+		w := newTestWatcher(gh, "o/a", "o/b", "o/c")
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		status := startTestWatcher(ctx, w)
+		synctest.Wait()
+
+		want := 5*time.Minute + 3*time.Second
+		if got := status.Load().Interval; got != want {
+			t.Fatalf("interval = %v, want %v", got, want)
+		}
+		time.Sleep(want - time.Second)
+		synctest.Wait()
+		if gh.watchCalls.Load() != 0 || gh.fetchCalls.Load() != 3 {
+			t.Fatalf("polled before budget interval: polls=%d fetches=%d", gh.watchCalls.Load(), gh.fetchCalls.Load())
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if gh.watchCalls.Load() != 1 || gh.fetchCalls.Load() != 6 {
+			t.Fatalf("time for refresh: polls=%d fetches=%d", gh.watchCalls.Load(), gh.fetchCalls.Load())
+		}
+	})
+}
+
+func TestExpensiveBoardIsManualOnlyUntilItShrinks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gh := &fakeGH{changed: true}
+		gh.refreshCost.Store(13 * 26)
+		w := newTestWatcher(gh, "o/r")
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		status := startTestWatcher(ctx, w)
+		synctest.Wait()
+		if !status.Load().ManualOnly || gh.fetchCalls.Load() != 0 {
+			t.Fatal("expensive board should skip startup fetch")
+		}
+		w.ForceRefresh()
+		synctest.Wait()
+		if gh.fetchCalls.Load() != 1 || !status.Load().ManualOnly {
+			t.Fatal("manual refresh should load the board with auto-refresh still off")
+		}
+		time.Sleep(maxAdaptiveInterval)
+		synctest.Wait()
+		if gh.fetchCalls.Load() != 1 || gh.estimateCalls.Load() != 3 || gh.watchCalls.Load() != 0 {
+			t.Fatalf("manual-only mode should only recheck counts: fetches=%d estimates=%d polls=%d", gh.fetchCalls.Load(), gh.estimateCalls.Load(), gh.watchCalls.Load())
+		}
+		gh.refreshCost.Store(26)
+		time.Sleep(maxAdaptiveInterval)
+		synctest.Wait()
+		if gh.fetchCalls.Load() != 2 || status.Load().ManualOnly {
+			t.Fatal("cheaper board should automatically reload and resume polling")
+		}
+	})
 }
 
 // A repo enabled at runtime whose first fetch fails must stay quiet: when
@@ -144,7 +217,7 @@ func TestRefreshQuietSurvivesFailedFetch(t *testing.T) {
 
 	// Enable o/new at runtime, then fail its first fetch.
 	w.applyRepos([]string{"o/r", "o/new"})
-	w.refresh(context.Background(), emit)
+	w.refresh(context.Background(), true, emit)
 	for _, ev := range *events {
 		if _, ok := ev.(state.PROpened); ok {
 			t.Fatalf("failed fetch produced PROpened: %v", ev)
@@ -158,7 +231,7 @@ func TestRefreshQuietSurvivesFailedFetch(t *testing.T) {
 	// which must be suppressed; and the repo is now warm for the future.
 	delete(gh.errByRepo, "o/new")
 	gh.prsByRepo["o/new"] = []state.Snapshot{snap("o/new", 5)}
-	w.refresh(context.Background(), emit)
+	w.refresh(context.Background(), true, emit)
 	for _, ev := range *events {
 		if _, ok := ev.(state.PROpened); ok {
 			t.Fatalf("first successful fetch of a quiet repo fired %v", ev)
@@ -172,7 +245,7 @@ func TestRefreshQuietSurvivesFailedFetch(t *testing.T) {
 	}
 
 	gh.prsByRepo["o/new"] = append(gh.prsByRepo["o/new"], snap("o/new", 6))
-	w.refresh(context.Background(), emit)
+	w.refresh(context.Background(), true, emit)
 	found := false
 	for _, ev := range *events {
 		if opened, ok := ev.(state.PROpened); ok && opened.Key == "o/new#6" {
@@ -193,12 +266,12 @@ func TestRefreshFailedRepoKeepsPreviousSnapshots(t *testing.T) {
 	w := newTestWatcher(gh, "o/r")
 	emit, events, snapshots := collect()
 
-	w.refresh(context.Background(), emit)
+	w.refresh(context.Background(), true, emit)
 
 	gh.errByRepo = map[string]error{"o/r": errors.New("boom")}
 	*events = nil
 	before := *snapshots
-	w.refresh(context.Background(), emit)
+	w.refresh(context.Background(), true, emit)
 	if *snapshots != before+1 {
 		t.Fatal("expected a board snapshot even on fetch failure")
 	}
@@ -219,7 +292,7 @@ func TestApplyRepos(t *testing.T) {
 	}}
 	w := newTestWatcher(gh, "o/a", "o/b")
 	emit, _, _ := collect()
-	w.refresh(context.Background(), emit)
+	w.refresh(context.Background(), true, emit)
 
 	names := []string{"o/b", "o/c"}
 	w.applyRepos(names)
@@ -329,11 +402,11 @@ func TestUpdateReposLatestWins(t *testing.T) {
 	w := newTestWatcher(&fakeGH{}, "o/r")
 	w.UpdateRepos([]string{"o/r", "o/new"})
 	w.UpdateRepos([]string{"o/new"})
-	got := w.takePendingRepos()
+	got := w.selectedRepos()
 	if len(got) != 1 || got[0] != "o/new" {
 		t.Errorf("pending = %v, want [o/new] (latest update wins)", got)
 	}
-	if again := w.takePendingRepos(); again != nil {
-		t.Errorf("pending not drained: %v", again)
+	if again := w.selectedRepos(); len(again) != 1 || again[0] != "o/new" {
+		t.Errorf("a redundant update signal lost the latest selection: %v", again)
 	}
 }

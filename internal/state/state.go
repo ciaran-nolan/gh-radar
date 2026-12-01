@@ -4,6 +4,7 @@
 package state
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -99,6 +100,9 @@ type RateLimit struct {
 	Limit     int
 	ResetAt   time.Time
 }
+
+// ErrRefreshBudget means fetching another PR page would breach the reserve.
+var ErrRefreshBudget = errors.New("not enough GraphQL budget for the next PR page")
 
 // Known reports whether this holds a real reading (the zero value does not).
 func (r RateLimit) Known() bool { return r.Limit > 0 }

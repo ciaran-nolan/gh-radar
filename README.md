@@ -51,6 +51,19 @@ repos:
 
 Or press `R` in the app to pick from every repo your gh login can see and toggle repos on/off — changes are written straight back to the config file.
 
+## Polling and API budget
+
+`gh-radar` counts open pull requests before loading review details. More pages
+mean slower polling. Each dashboard targets up to 25% of your hourly GitHub
+GraphQL budget for automatic refresh. If a board would need more than 15 minutes
+between polls (or your configured interval, if longer), the footer shows
+**manual refresh only**. The app periodically rechecks the count and resumes
+automatic refresh when the board fits again.
+
+Press `r` to refresh on demand. Automatic and manual refreshes check the
+reported budget against a 200-point reserve for `gh` and other tools. If a
+refresh would breach the reserve, the footer shows when the budget resets.
+
 ## Keys
 
 | Key | Action |

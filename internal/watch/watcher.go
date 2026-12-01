@@ -1,11 +1,12 @@
-// Package watch runs the polling loop: a cheap notifications heartbeat every
-// tick, a real re-fetch and diff only when the heartbeat says something moved.
-// It is headless — the TUI is just one subscriber to what it emits.
+// Package watch schedules notification polling and refreshes the PR board
+// within the shared GraphQL budget. The TUI subscribes to its updates.
 package watch
 
 import (
 	"cmp"
 	"context"
+	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -18,31 +19,41 @@ import (
 
 // Messages emitted to subscribers.
 type (
-	// SnapshotMsg carries the full derived board after any re-fetch.
-	SnapshotMsg struct{ Rows []state.Row }
+	// SnapshotMsg carries the derived board. Cached snapshots can change the
+	// visible repos without advancing the last successful refresh time.
+	SnapshotMsg struct {
+		Rows   []state.Row
+		Cached bool
+	}
 	// EventMsg carries one state transition (chime-worthy or log-worthy).
 	EventMsg struct{ Event state.Event }
 	// RefreshingMsg fires when a board re-fetch starts; SnapshotMsg ends it.
 	RefreshingMsg struct{}
 	// ErrMsg carries a transient failure; the loop keeps running.
 	ErrMsg struct{ Err error }
-	// RateLimitMsg reports the GraphQL budget after a fetch. Paused is true
-	// when the watcher has suspended fetches until RateLimit.ResetAt.
+	// RateLimitMsg reports the GraphQL budget and the resulting poll policy.
 	RateLimitMsg struct {
-		RateLimit state.RateLimit
-		Paused    bool
+		RateLimit  state.RateLimit
+		Paused     bool
+		ManualOnly bool
+		Interval   time.Duration
 	}
 )
 
-// rateLimitFloor is the GraphQL budget below which the watcher stops fetching
-// until the window resets, so it can never fully exhaust the API.
-const rateLimitFloor = 200
+const (
+	rateLimitReserve = 200
+	// Each dashboard targets up to a quarter of the hourly allocation, so
+	// multiple dashboards and interactive gh commands have room to coexist.
+	autoBudgetDivisor   = 4
+	maxAdaptiveInterval = 15 * time.Minute
+)
 
 // GitHubClient is the slice of GitHub access the watcher needs. It is
 // satisfied by *ghapi.Client and defined here so tests can substitute a fake.
 type GitHubClient interface {
 	HeartbeatChanged(ctx context.Context) (changed bool, pollInterval time.Duration, err error)
-	FetchOpenPRs(ctx context.Context, repo string) ([]state.Snapshot, state.RateLimit, error)
+	EstimateRefresh(ctx context.Context, repos []string) (state.RateLimit, int, error)
+	FetchOpenPRs(ctx context.Context, repo string, limit state.RateLimit, reserve int) ([]state.Snapshot, state.RateLimit, error)
 }
 
 // Watcher is the polling engine. Everything except the pending repo update
@@ -79,9 +90,9 @@ type Watcher struct {
 	// Stall alerts already emitted, so each stall chimes once.
 	stallAlerted map[string]struct{}
 
-	// When the GraphQL budget ran low, fetches are suspended until this time
-	// (the reported reset); the zero value means not paused.
-	rlPausedUntil time.Time
+	rateLimit      state.RateLimit
+	refreshCost    int
+	serverInterval time.Duration
 }
 
 // New builds a Watcher for the repos enabled in cfg.
@@ -116,40 +127,63 @@ func trackKey(key string, bot state.Bot) string { return key + "/" + string(bot)
 
 // Run polls until ctx is cancelled, calling emit for every message.
 // emit must be safe to call from this goroutine (tea.Program.Send is).
-func (w *Watcher) Run(ctx context.Context, emit func(msg any)) {
-	// Initial load renders the board before the first heartbeat.
-	w.refresh(ctx, emit)
-
-	interval := time.Duration(w.cfg.PollIntervalSeconds) * time.Second
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+func (w *Watcher) Run(ctx context.Context, emit func(any)) {
+	w.refresh(ctx, false, emit)
+	timer := time.NewTimer(0)
+	defer timer.Stop()
 
 	ticks := 0
 	for {
+		status := w.pollingStatus(time.Now())
+		delay := status.Interval
+		switch {
+		case status.Paused:
+			delay = max(delay, time.Until(status.RateLimit.ResetAt))
+		case status.ManualOnly:
+			// Check the cheap PR counts periodically so automatic refresh can
+			// resume when the workload shrinks.
+			delay = max(delay, maxAdaptiveInterval)
+		}
+		timer.Reset(delay)
 		select {
 		case <-ctx.Done():
 			return
 		case <-w.refreshCh:
-			w.refresh(ctx, emit)
+			w.refresh(ctx, true, emit)
+			ticks = 0
 		case <-w.updateCh:
-			w.applyRepos(w.takePendingRepos())
-			w.refresh(ctx, emit)
-		case <-ticker.C:
+			names := w.selectedRepos()
+			if slices.Equal(w.enabled, names) {
+				continue
+			}
+			w.applyRepos(names)
+			w.refreshCost = 0
+			emit(SnapshotMsg{Rows: w.rows(time.Now()), Cached: true})
+			w.refresh(ctx, false, emit)
+			ticks = 0
+		case <-timer.C:
+			if len(w.enabled) == 0 {
+				continue
+			}
+			if status.Paused || status.ManualOnly {
+				w.refresh(ctx, false, emit)
+				ticks = 0
+				continue
+			}
 			ticks++
 			changed, pollInterval, err := w.gh.HeartbeatChanged(ctx)
+			if pollInterval > w.serverInterval {
+				w.serverInterval = pollInterval
+				emit(w.pollingStatus(time.Now()))
+			}
 			if err != nil {
 				emit(ErrMsg{Err: err})
 				continue
 			}
-			// Reconciliation: even with no notification, re-fetch
-			// occasionally so nothing can stay stale forever.
-			if changed || ticks%w.cfg.ReconcileEveryTicks == 0 {
-				w.refresh(ctx, emit)
-			}
-			// Respect a server-raised poll interval.
-			if pollInterval > interval {
-				interval = pollInterval
-				ticker.Reset(interval)
+			// Reconcile periodically even when notifications are quiet.
+			if changed || ticks >= w.cfg.ReconcileEveryTicks {
+				w.refresh(ctx, false, emit)
+				ticks = 0
 			}
 		}
 	}
@@ -164,43 +198,74 @@ func (w *Watcher) ForceRefresh() {
 	}
 }
 
-func (w *Watcher) takePendingRepos() []string {
+func (w *Watcher) selectedRepos() []string {
 	w.reposMu.Lock()
 	defer w.reposMu.Unlock()
-	names := w.pendingRepos
-	w.pendingRepos = nil
-	return names
+	return w.pendingRepos
 }
 
-func (w *Watcher) refresh(ctx context.Context, emit func(msg any)) {
-	if now := time.Now(); w.rlPausedUntil.After(now) {
-		// Out of GraphQL budget: skip the fetch, just report the pause.
-		emit(RateLimitMsg{RateLimit: state.RateLimit{ResetAt: w.rlPausedUntil}, Paused: true})
+func (w *Watcher) pollingStatus(now time.Time) RateLimitMsg {
+	base := time.Duration(w.cfg.PollIntervalSeconds) * time.Second
+	status := RateLimitMsg{RateLimit: w.rateLimit, Interval: max(base, w.serverInterval)}
+	if !w.rateLimit.Known() {
+		return status
+	}
+	status.Paused = w.rateLimit.ResetAt.After(now) &&
+		w.rateLimit.Remaining-rateLimitReserve < max(1, w.refreshCost)
+	if w.refreshCost == 0 {
+		return status
+	}
+	hourly := int64(max(1, w.rateLimit.Limit/autoBudgetDivisor))
+	// Include the one-point count query when spacing automatic refreshes.
+	seconds := (int64(w.refreshCost+1)*3600 + hourly - 1) / hourly
+	adaptive := time.Duration(seconds) * time.Second
+	status.ManualOnly = adaptive > max(base, maxAdaptiveInterval)
+	if !status.ManualOnly {
+		status.Interval = max(status.Interval, adaptive)
+	}
+	return status
+}
+
+func (w *Watcher) refresh(ctx context.Context, manual bool, emit func(any)) {
+	defer func() { emit(w.pollingStatus(time.Now())) }()
+	if len(w.enabled) == 0 || w.pollingStatus(time.Now()).Paused {
 		return
 	}
+	limit, cost, err := w.gh.EstimateRefresh(ctx, w.enabled)
+	if err != nil {
+		emit(ErrMsg{Err: fmt.Errorf("checking PR refresh budget: %w", err)})
+		emit(SnapshotMsg{Rows: w.rows(time.Now()), Cached: true})
+		return
+	}
+	w.rateLimit, w.refreshCost = limit, cost
+	status := w.pollingStatus(time.Now())
+	if limit.Remaining-rateLimitReserve < cost || (status.ManualOnly && !manual) {
+		return
+	}
+
 	emit(RefreshingMsg{})
 	next := map[string]state.Snapshot{}
 	fetched := map[string]struct{}{}
-	var rl state.RateLimit
 	for _, repo := range w.enabled {
-		snaps, repoRL, err := w.gh.FetchOpenPRs(ctx, repo)
+		snaps, limit, err := w.gh.FetchOpenPRs(ctx, repo, w.rateLimit, rateLimitReserve)
+		w.rateLimit = limit
+		if errors.Is(err, state.ErrRefreshBudget) {
+			break
+		}
 		if err != nil {
 			emit(ErrMsg{Err: err})
-			// Keep the previous snapshots for this repo so a transient
-			// failure doesn't report every PR as closed.
-			for k, s := range w.prev {
-				if s.Repo == repo {
-					next[k] = s
-				}
-			}
 			continue
-		}
-		if repoRL.Known() {
-			rl = repoRL // the latest repo's reading is the freshest budget
 		}
 		fetched[repo] = struct{}{}
 		for _, s := range snaps {
 			next[s.Key()] = s
+		}
+	}
+	// Keep previous snapshots for failed or skipped repos. Only a complete
+	// fetch for a repo can tell us that a PR closed.
+	for key, snapshot := range w.prev {
+		if _, ok := fetched[snapshot.Repo]; !ok {
+			next[key] = snapshot
 		}
 	}
 
@@ -225,8 +290,13 @@ func (w *Watcher) refresh(ctx context.Context, emit func(msg any)) {
 	w.trackRequests(next, now, stallAfter, emit)
 	w.prev = next
 
-	rows := make([]state.Row, 0, len(next))
-	for _, s := range next {
+	emit(SnapshotMsg{Rows: w.rows(now), Cached: len(fetched) == 0})
+}
+
+func (w *Watcher) rows(now time.Time) []state.Row {
+	stallAfter := time.Duration(w.cfg.StallAfterMinutes) * time.Minute
+	rows := make([]state.Row, 0, len(w.prev))
+	for _, s := range w.prev {
 		rows = append(rows, state.Derive(s, w.requestAges(s.Key()), now, stallAfter))
 	}
 	slices.SortFunc(rows, func(a, b state.Row) int {
@@ -235,15 +305,7 @@ func (w *Watcher) refresh(ctx context.Context, emit func(msg any)) {
 			cmp.Compare(b.Number, a.Number), // newest PR first within a repo
 		)
 	})
-	emit(SnapshotMsg{Rows: rows})
-
-	if rl.Known() {
-		emit(RateLimitMsg{RateLimit: rl})
-		if rl.Remaining < rateLimitFloor {
-			// Suspend fetches until the window resets so we can't exhaust it.
-			w.rlPausedUntil = rl.ResetAt
-		}
-	}
+	return rows
 }
 
 // trackRequests maintains first-seen times for pending review requests and

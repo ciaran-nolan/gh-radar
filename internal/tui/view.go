@@ -59,7 +59,7 @@ func (m Model) boardView(width int) string {
 	// App header: name plus a rolling 24h Copilot spend, since each review
 	// costs premium requests.
 	header := titleStyle.Render(" gh-radar ")
-	if !m.started {
+	if !m.started && !m.polling.Paused && !m.polling.ManualOnly {
 		header += dimStyle.Render(" loading…")
 	} else if runs := m.copilotRuns(); runs > 0 {
 		header += dimStyle.Render(fmt.Sprintf("copilot spend (24hr): %d reviews ≈ %d req",
@@ -308,16 +308,21 @@ func shortRepo(full string) string {
 	return full
 }
 
-// rateLimitStatus is the footer's GraphQL-budget segment: the remaining count,
-// or a paused warning when the watcher has backed off until the window resets.
+// rateLimitStatus reports the budget and whether the board will poll again.
 func (m Model) rateLimitStatus() string {
-	if m.rlPaused {
-		return " · ⚠ API budget spent — paused until " + m.rateLimit.ResetAt.Local().Format("15:04")
+	if !m.polling.RateLimit.Known() {
+		return ""
 	}
-	if m.rateLimit.Known() {
-		return fmt.Sprintf(" · api %d/%d", m.rateLimit.Remaining, m.rateLimit.Limit)
+	limit := m.polling.RateLimit
+	status := fmt.Sprintf(" · api %d/%d", limit.Remaining, limit.Limit)
+	switch {
+	case m.polling.Paused:
+		return status + " · preserving budget until " + limit.ResetAt.Local().Format("15:04")
+	case m.polling.ManualOnly:
+		return status + " · manual refresh only (r)"
+	default:
+		return status + " · poll " + m.polling.Interval.String()
 	}
-	return ""
 }
 
 // copilotRuns totals Copilot reviews across the board in the last 24 hours.

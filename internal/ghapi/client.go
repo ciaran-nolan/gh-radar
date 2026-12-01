@@ -3,11 +3,15 @@
 package ghapi
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/cli/go-gh/v2/pkg/api"
@@ -36,9 +40,18 @@ type Client struct {
 	httpClient *http.Client
 	token      string
 	feedURL    string
+	prPageCost atomic.Int64 // latest cost GitHub reported for the PR query
 
 	// Conditional-request state for the notifications heartbeat.
-	lastModified string
+	lastModified      string
+	notificationsETag string
+	notifications     []notification
+}
+
+type notification struct {
+	ID        string `json:"id"`
+	UpdatedAt string `json:"updated_at"`
+	Reason    string `json:"reason"`
 }
 
 // New builds a Client from the gh CLI's credentials, targeting whichever
@@ -74,9 +87,9 @@ func notificationsURL(host string) string {
 }
 
 // HeartbeatChanged makes one conditional request to the notifications feed.
-// A 304 means nothing anywhere has changed and costs no rate limit; a 200
-// means "something moved — go re-fetch and diff". It also reports the
-// server-directed minimum poll interval (zero when GitHub doesn't send one).
+// Some responses repeat the same notifications with status 200, even when
+// sent a matching validator. Compare their activity before a GraphQL refresh.
+// It also reports the server-directed minimum poll interval, if one is sent.
 func (c *Client) HeartbeatChanged(ctx context.Context) (changed bool, pollInterval time.Duration, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.feedURL, nil)
 	if err != nil {
@@ -87,6 +100,9 @@ func (c *Client) HeartbeatChanged(ctx context.Context) (changed bool, pollInterv
 	req.Header.Set("X-GitHub-Api-Version", apiVersion)
 	if c.lastModified != "" {
 		req.Header.Set("If-Modified-Since", c.lastModified)
+	}
+	if c.notificationsETag != "" {
+		req.Header.Set("If-None-Match", c.notificationsETag)
 	}
 
 	resp, err := c.httpClient.Do(req)
@@ -105,13 +121,17 @@ func (c *Client) HeartbeatChanged(ctx context.Context) (changed bool, pollInterv
 	case http.StatusNotModified:
 		return false, pollInterval, nil
 	case http.StatusOK:
-		// Drain before close so the keep-alive connection can be reused on
-		// the next tick.
-		_, _ = io.Copy(io.Discard, resp.Body)
-		if lm := resp.Header.Get("Last-Modified"); lm != "" {
-			c.lastModified = lm
+		var notifications []notification
+		if err := json.NewDecoder(resp.Body).Decode(&notifications); err != nil {
+			return false, pollInterval, fmt.Errorf("reading notifications heartbeat: %w", err)
 		}
-		return true, pollInterval, nil
+		_, _ = io.Copy(io.Discard, resp.Body)
+		slices.SortFunc(notifications, func(a, b notification) int { return cmp.Compare(a.ID, b.ID) })
+		changed := !slices.Equal(notifications, c.notifications)
+		c.notifications = notifications
+		c.lastModified = resp.Header.Get("Last-Modified")
+		c.notificationsETag = resp.Header.Get("ETag")
+		return changed, pollInterval, nil
 	default:
 		return false, pollInterval, fmt.Errorf("notifications heartbeat: HTTP %d", resp.StatusCode)
 	}

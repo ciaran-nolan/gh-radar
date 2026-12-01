@@ -98,8 +98,7 @@ type Model struct {
 	logs    []string
 	started bool
 
-	rateLimit state.RateLimit // latest GraphQL budget, shown in the footer
-	rlPaused  bool            // fetches suspended until rateLimit.ResetAt
+	polling watch.RateLimitMsg // latest GraphQL budget and polling status
 }
 
 // New builds a Model from the GitHub client, watcher, and config.
@@ -122,7 +121,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.rows = msg.Rows
 		m.started = true
 		m.refreshing = false
-		m.lastUpdated = time.Now()
+		if !msg.Cached {
+			m.lastUpdated = time.Now()
+		}
 		if m.cursor >= len(m.rows) {
 			m.cursor = max(0, len(m.rows)-1)
 		}
@@ -153,8 +154,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case watch.RateLimitMsg:
-		m.rateLimit = msg.RateLimit
-		m.rlPaused = msg.Paused
+		m.polling = msg
 		return m, nil
 
 	case statusMsg:

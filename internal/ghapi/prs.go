@@ -2,9 +2,13 @@ package ghapi
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/cli/go-gh/v2/pkg/api"
 
 	"github.com/ciaran-nolan/gh-radar/internal/state"
 )
@@ -19,13 +23,17 @@ const copilotReviewerNodeID = "BOT_kgDOCnlnWA"
 // paginates, so busy repos still aren't truncated.
 const prsPerPage = 25
 
+// GitHub reports this cost for openPRsQuery, including short pages. Keep the
+// estimate in sync with the nested connection sizes below.
+const prPageCost = 26
+
 // Nested connections aren't paginated (that would need a follow-up query per
 // PR), so they take a fixed page size. Requested reviewers are few — the two
 // bots plus the odd human — so 10 is ample and keeps the query's GraphQL
 // rate-limit cost down; review threads take 100 to count unresolved accurately.
 var openPRsQuery = fmt.Sprintf(`
 query($owner: String!, $name: String!, $cursor: String) {
-  rateLimit { limit remaining resetAt }
+  rateLimit { limit remaining resetAt cost }
   repository(owner: $owner, name: $name) {
     pullRequests(states: OPEN, first: %d, after: $cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
       pageInfo { hasNextPage endCursor }
@@ -137,6 +145,7 @@ type prQueryResponse struct {
 		Limit     int       `json:"limit"`
 		Remaining int       `json:"remaining"`
 		ResetAt   time.Time `json:"resetAt"`
+		Cost      int       `json:"cost"`
 	} `json:"rateLimit"`
 	Repository struct {
 		PullRequests struct {
@@ -149,31 +158,98 @@ type prQueryResponse struct {
 	} `json:"repository"`
 }
 
+// EstimateRefresh counts open PRs with a cheap query so even the first board
+// refresh can be budgeted before fetching review details.
+func (c *Client) EstimateRefresh(ctx context.Context, repos []string) (state.RateLimit, int, error) {
+	var fields strings.Builder
+	var declarations []string
+	variables := make(map[string]any, 2*len(repos))
+	var aliases []string
+	for i, repo := range repos {
+		owner, name, err := splitRepo(repo)
+		if err != nil {
+			continue // FetchOpenPRs reports the invalid entry with the repo name.
+		}
+		ownerVar, nameVar := fmt.Sprintf("owner%d", i), fmt.Sprintf("name%d", i)
+		alias := fmt.Sprintf("repo%d", i)
+		aliases = append(aliases, alias)
+		variables[ownerVar], variables[nameVar] = owner, name
+		declarations = append(declarations, "$"+ownerVar+":String!", "$"+nameVar+":String!")
+		fmt.Fprintf(&fields, " %s: repository(owner:$%s,name:$%s) { pullRequests(states:OPEN) { totalCount } }", alias, ownerVar, nameVar)
+	}
+	query := "query"
+	if len(declarations) > 0 {
+		query += "(" + strings.Join(declarations, ",") + ")"
+	}
+	query += " { rateLimit { limit remaining resetAt }" + fields.String() + " }"
+	var data map[string]json.RawMessage
+	if err := c.gql.DoWithContext(ctx, query, variables, &data); err != nil {
+		// A deleted or inaccessible repo must not block other repos. GraphQL
+		// still returns their counts and the rate limit in a partial response.
+		var gqlErr *api.GraphQLError
+		if !errors.As(err, &gqlErr) || len(data["rateLimit"]) == 0 {
+			return state.RateLimit{}, 0, err
+		}
+		for _, item := range gqlErr.Errors {
+			if item.Type != "NOT_FOUND" && item.Type != "FORBIDDEN" {
+				return state.RateLimit{}, 0, err
+			}
+		}
+	}
+	var limit state.RateLimit
+	if err := json.Unmarshal(data["rateLimit"], &limit); err != nil {
+		return limit, 0, fmt.Errorf("decoding GraphQL budget: %w", err)
+	}
+	if !limit.Known() {
+		return limit, 0, errors.New("GitHub did not report a GraphQL budget")
+	}
+	pages := 0
+	for _, alias := range aliases {
+		var repo struct{ PullRequests struct{ TotalCount int } }
+		if err := json.Unmarshal(data[alias], &repo); err != nil {
+			return limit, 0, fmt.Errorf("decoding open PR count: %w", err)
+		}
+		pages += max(1, (repo.PullRequests.TotalCount+prsPerPage-1)/prsPerPage)
+	}
+	return limit, pages * max(prPageCost, int(c.prPageCost.Load())), nil
+}
+
 // FetchOpenPRs returns snapshots for every open PR in one repo, paginating
-// until the connection is exhausted.
-func (c *Client) FetchOpenPRs(ctx context.Context, repo string) ([]state.Snapshot, state.RateLimit, error) {
+// until the connection is exhausted or the next page would breach the reserve.
+func (c *Client) FetchOpenPRs(ctx context.Context, repo string, limit state.RateLimit, reserve int) ([]state.Snapshot, state.RateLimit, error) {
 	owner, name, err := splitRepo(repo)
 	if err != nil {
-		return nil, state.RateLimit{}, err
+		return nil, limit, err
 	}
 
 	var nodes []prNode
-	var rl state.RateLimit // the last page's reading is the freshest budget
-	var cursor any         // nil on the first page: "after" is omitted
+	var cursor any // nil on the first page: "after" is omitted
 	for {
+		if limit.Remaining-reserve < max(prPageCost, int(c.prPageCost.Load())) {
+			return nil, limit, state.ErrRefreshBudget
+		}
 		var resp prQueryResponse
 		err := c.gql.DoWithContext(ctx, openPRsQuery, map[string]any{
 			"owner":  owner,
 			"name":   name,
 			"cursor": cursor,
 		}, &resp)
-		if err != nil {
-			return nil, state.RateLimit{}, fmt.Errorf("fetching PRs for %s: %w", repo, err)
-		}
-		rl = state.RateLimit{
+		reported := state.RateLimit{
 			Remaining: resp.RateLimit.Remaining,
 			Limit:     resp.RateLimit.Limit,
 			ResetAt:   resp.RateLimit.ResetAt,
+		}
+		if reported.Known() {
+			limit = reported
+		}
+		if err != nil {
+			return nil, limit, fmt.Errorf("fetching PRs for %s: %w", repo, err)
+		}
+		if !reported.Known() {
+			return nil, limit, fmt.Errorf("fetching PRs for %s: GitHub did not report a GraphQL budget", repo)
+		}
+		if resp.RateLimit.Cost > 0 {
+			c.prPageCost.Store(int64(resp.RateLimit.Cost))
 		}
 		page := resp.Repository.PullRequests
 		nodes = append(nodes, page.Nodes...)
@@ -187,7 +263,7 @@ func (c *Client) FetchOpenPRs(ctx context.Context, repo string) ([]state.Snapsho
 	for _, pr := range nodes {
 		snaps = append(snaps, snapshotFromNode(repo, pr))
 	}
-	return snaps, rl, nil
+	return snaps, limit, nil
 }
 
 // splitRepo parses an "owner/name" repo spec, rejecting empty or
